@@ -4,6 +4,7 @@ version = "0.3.0"
 description = "选中代码后右键或直接打开侧边栏向本机 OMP 只读 Agent 提问，在右侧工具窗口流式展示，支持追问、实时选区引用、上下文压缩与历史会话。"
 authors = ["Pieory"]
 license = "GPL-3.0-only"
+icon = "icons/explainer.svg"
 categories = ["ai", "tools"]
 engines.openidea = "^1.25"
 wasm = "dist/plugin.wasm"
@@ -41,6 +42,6 @@ mac = "Meta+Alt+E"
 [[contributes.views]]
 id = "explainer"
 title = "AI 代码解释"
-icon = "file-code"
+icon = "icons/explainer.svg"
 location = "right"
 web = "web/index.html"
