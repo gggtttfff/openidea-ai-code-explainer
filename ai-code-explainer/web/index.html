@@ -860,10 +860,6 @@
       view.details.classList.remove('hidden');
       view.summary.textContent = live ? '思考中…（' + reasoning.length + ' 字）' : '思考过程（' + reasoning.length + ' 字）';
       view.reasoningPre.textContent = reasoning;
-      if (live && !view.details.dataset.touched) {
-        view.details.open = true;
-        view.details.dataset.touched = '1';
-      }
     } else {
       view.details.classList.add('hidden');
     }
