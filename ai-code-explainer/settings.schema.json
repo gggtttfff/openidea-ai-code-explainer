@@ -1,0 +1,10 @@
+{
+  "properties": {
+    "systemPrompt": {
+      "type": "string",
+      "title": "系统提示词",
+      "multiline": true,
+      "default": "你是一个只读的代码解释助手，读取理解代码后给出专业冷静的解释"
+    }
+  }
+}

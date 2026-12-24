@@ -1,0 +1,45 @@
+id = "pieory.ai-code-explainer"
+name = "AI 代码解释"
+version = "0.2.0"
+description = "选中代码后右键通过本机 OMP 只读 Agent 解释，并在右侧工具窗口流式展示，支持追问与历史会话。"
+authors = ["Pieory"]
+license = "MIT"
+categories = ["ai", "tools"]
+engines.openidea = "^1.25"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:explain", "on-view:explainer"]
+
+[capabilities]
+required = ["editor.read", "project.read", "process:omp"]
+optional = ["clipboard"]
+
+[capabilities.reasons]
+"editor.read" = "读取当前编辑器里选中的代码，用于解释。"
+"project.read" = "读取项目根路径，用于按项目隔离历史会话。"
+"process:omp" = "调用本机 omp 只读 Agent（read/grep/glob），模型请求由 omp 使用系统配置发出。"
+"clipboard" = "点击解释结果里的复制按钮时，把结果写入剪贴板。"
+
+[contributes.settings]
+title = "AI 代码解释"
+schema = "settings.schema.json"
+
+[[contributes.commands]]
+id = "explain"
+title = "用 AI 解释代码"
+category = "AI 代码解释"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "explain"
+
+[[contributes.keymaps]]
+command = "explain"
+key = "Ctrl+Alt+E"
+mac = "Meta+Alt+E"
+
+[[contributes.views]]
+id = "explainer"
+title = "AI 代码解释"
+icon = "file-code"
+location = "right"
+web = "web/index.html"
