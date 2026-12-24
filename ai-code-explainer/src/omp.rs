@@ -3,6 +3,7 @@
 //! 供应商、模型与密钥都由系统 `omp` 配置管理；插件只读取模型目录、
 //! 传入选中的代码和系统提示词，并解析 `--mode=json` 的流式事件。
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use openidea_plugin::host::{self, Command};
@@ -324,7 +325,7 @@ pub fn run_chat(
     session_id: &str,
     prompt: &str,
     overlay_path: Option<&str>,
-    mut on_delta: impl FnMut(&str, &str, Option<&str>) -> bool,
+    mut on_delta: impl FnMut(&str, &str, &[ToolUpdate], Option<&str>) -> bool,
 ) -> Result<Completion, AgentError> {
     let command = build_command(model, thinking, system_prompt, session_id, prompt, overlay_path);
     let child = host::start(&command, Some(project)).map_err(map_start_error)?;
@@ -355,13 +356,14 @@ pub fn run_chat(
 
         // 5.2 解析本批 stdout 事件并推给页面
         let (content_delta, reasoning_delta) = stream.feed(&chunk.stdout);
+        let tool_updates = std::mem::take(&mut stream.tool_updates);
         let notice = stream.status.take();
-        if !content_delta.is_empty() || !reasoning_delta.is_empty() || notice.is_some() {
-            if !on_delta(&content_delta, &reasoning_delta, notice.as_deref()) {
+        if !content_delta.is_empty() || !reasoning_delta.is_empty() || !tool_updates.is_empty() || notice.is_some() {
+            if !on_delta(&content_delta, &reasoning_delta, &tool_updates, notice.as_deref()) {
                 let _ = child.kill();
                 return Err(AgentError::Cancelled);
             }
-        } else if !on_delta("", "", None) {
+        } else if !on_delta("", "", &[], None) {
             let _ = child.kill();
             return Err(AgentError::Cancelled);
         }
@@ -370,9 +372,10 @@ pub fn run_chat(
         if let Some(status) = chunk.status {
             exit_status = Some(status);
             let (tail_content, tail_reasoning) = stream.finish();
+            let tail_tools = std::mem::take(&mut stream.tool_updates);
             let tail_notice = stream.status.take();
-            if !tail_content.is_empty() || !tail_reasoning.is_empty() || tail_notice.is_some() {
-                if !on_delta(&tail_content, &tail_reasoning, tail_notice.as_deref()) {
+            if !tail_content.is_empty() || !tail_reasoning.is_empty() || !tail_tools.is_empty() || tail_notice.is_some() {
+                if !on_delta(&tail_content, &tail_reasoning, &tail_tools, tail_notice.as_deref()) {
                     return Err(AgentError::Cancelled);
                 }
             }
@@ -448,6 +451,17 @@ fn summarize_text(text: &str) -> String {
     }
 }
 
+/// 一次工具调用的开始或结束更新。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolUpdate {
+    pub id: String,
+    pub name: String,
+    /// 工具结束时计算的耗时毫秒；开始时为 `None`。
+    pub duration_ms: Option<u64>,
+    /// 开始为 `None`，结束为是否成功。
+    pub success: Option<bool>,
+}
+
 /// `omp --mode=json` 的事件流解析器。
 #[derive(Default)]
 pub struct OmpStream {
@@ -456,6 +470,10 @@ pub struct OmpStream {
     pub error: Option<String>,
     /// 自动压缩上下文时给页面的状态提示，读取后清空。
     pub status: Option<String>,
+    /// 本批解析出的工具调用更新，调用方读取后清空。
+    pub tool_updates: Vec<ToolUpdate>,
+    /// 正在执行的工具：调用 ID → (工具名, 开始时间)。
+    tool_starts: HashMap<String, (String, Instant)>,
     pub finished: bool,
 }
 
@@ -498,7 +516,7 @@ impl OmpStream {
         if matches!(
             event_type,
             "agent_start" | "turn_start" | "message_start" | "message_update" | "tool_execution_start"
-                | "auto_compaction_start" | "auto_compaction_end"
+                | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end"
         ) {
             self.finished = false;
         }
@@ -523,6 +541,25 @@ impl OmpStream {
                     }
                     _ => {}
                 }
+            }
+            "tool_execution_start" => {
+                let id = value.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_owned();
+                let name = value.get("toolName").and_then(Value::as_str).unwrap_or("").to_owned();
+                self.tool_starts.insert(id.clone(), (name.clone(), Instant::now()));
+                self.tool_updates.push(ToolUpdate { id, name, duration_ms: None, success: None });
+            }
+            "tool_execution_end" => {
+                let id = value.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_owned();
+                let ended_name = value.get("toolName").and_then(Value::as_str).unwrap_or("").to_owned();
+                let is_error = value.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                let (name, duration_ms) = match self.tool_starts.remove(&id) {
+                    Some((started_name, started)) => {
+                        let name = if ended_name.is_empty() { started_name } else { ended_name };
+                        (name, Some(started.elapsed().as_millis() as u64))
+                    }
+                    None => (ended_name, None),
+                };
+                self.tool_updates.push(ToolUpdate { id, name, duration_ms, success: Some(!is_error) });
             }
             "auto_compaction_start" => {
                 self.status = Some("上下文接近上限，正在自动压缩历史…".to_owned());

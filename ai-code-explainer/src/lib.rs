@@ -12,7 +12,7 @@ use openidea_plugin::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::omp::{AgentError, Completion, DEFAULT_SYSTEM_PROMPT, DEFAULT_THINKING, ModelOption};
+use crate::omp::{AgentError, Completion, DEFAULT_SYSTEM_PROMPT, DEFAULT_THINKING, ModelOption, ToolUpdate};
 
 /// 与 `plugin.toml` 中 `[[contributes.views]]` 的 id 一致。
 const VIEW_ID: &str = "explainer";
@@ -22,6 +22,24 @@ const OMP_OVERLAY_FILE: &str = "omp-config.yml";
 const SELECTION_PREVIEW_CHARS: usize = 8;
 /// 输入框为空但引用了代码时的默认问题。
 const DEFAULT_REFERENCE_QUESTION: &str = "请解释这段代码";
+
+/// 一轮回答中一次工具调用的简略记录。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolUsage {
+    /// 工具调用 ID，用于把开始与结束事件合并到同一条记录。
+    #[serde(default)]
+    pub id: String,
+    /// 工具名称（read / grep / glob）。
+    #[serde(default)]
+    pub name: String,
+    /// 耗时毫秒；尚未结束时为 `None`。
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// 是否成功；执行中为 `None`。
+    #[serde(default)]
+    pub success: Option<bool>,
+}
 
 /// 一次追问或一次初始解释。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,11 +51,14 @@ pub struct Turn {
     pub answer: String,
     /// 模型的思考过程（部分模型返回）。
     pub reasoning: String,
+    /// 本轮使用的工具及耗时、结果。
+    #[serde(default)]
+    pub tools: Vec<ToolUsage>,
 }
 
 impl Turn {
     fn new(question: Option<String>) -> Self {
-        Self { question, answer: String::new(), reasoning: String::new() }
+        Self { question, answer: String::new(), reasoning: String::new(), tools: Vec::new() }
     }
 }
 
@@ -658,26 +679,56 @@ impl Explainer {
         let task = host::begin_task("OMP 正在解释代码", true);
         let mut content = String::new();
         let mut reasoning = String::new();
-        let mut push_delta = |content_delta: &str, reasoning_delta: &str, notice: Option<&str>| {
-            if let Some(notice) = notice {
-                let toast = serde_json::json!({ "type": "toast", "message": notice });
-                let _ = host::post_view_message(VIEW_ID, &toast.to_string());
-            }
-            if !content_delta.is_empty() || !reasoning_delta.is_empty() {
-                content.push_str(content_delta);
-                reasoning.push_str(reasoning_delta);
-                let delta = serde_json::json!({
-                    "type": "delta",
-                    "requestId": thread_id,
-                    "turnIndex": turn_index,
-                    "content": content_delta,
-                    "reasoning": reasoning_delta,
-                });
-                let _ = host::post_view_message(VIEW_ID, &delta.to_string());
-            }
-            task.report(0, None, Some("OMP 正在阅读并解释代码…"));
-            !task.is_cancelled()
-        };
+        let mut tool_usages: Vec<ToolUsage> = Vec::new();
+        let mut push_delta =
+            |content_delta: &str, reasoning_delta: &str, tool_updates: &[ToolUpdate], notice: Option<&str>| {
+                if let Some(notice) = notice {
+                    let toast = serde_json::json!({ "type": "toast", "message": notice });
+                    let _ = host::post_view_message(VIEW_ID, &toast.to_string());
+                }
+                // 1.1 把工具开始/结束合并为同一调用记录
+                let mut changed_tools: Vec<ToolUsage> = Vec::new();
+                for update in tool_updates {
+                    let index = tool_usages.iter().position(|tool| tool.id == update.id);
+                    let tool = match index {
+                        Some(index) => {
+                            let tool = &mut tool_usages[index];
+                            if !update.name.is_empty() {
+                                tool.name = update.name.clone();
+                            }
+                            tool.duration_ms = update.duration_ms;
+                            tool.success = update.success;
+                            tool.clone()
+                        }
+                        None => {
+                            let tool = ToolUsage {
+                                id: update.id.clone(),
+                                name: update.name.clone(),
+                                duration_ms: update.duration_ms,
+                                success: update.success,
+                            };
+                            tool_usages.push(tool.clone());
+                            tool
+                        }
+                    };
+                    changed_tools.push(tool);
+                }
+                if !content_delta.is_empty() || !reasoning_delta.is_empty() || !changed_tools.is_empty() {
+                    content.push_str(content_delta);
+                    reasoning.push_str(reasoning_delta);
+                    let delta = serde_json::json!({
+                        "type": "delta",
+                        "requestId": thread_id,
+                        "turnIndex": turn_index,
+                        "content": content_delta,
+                        "reasoning": reasoning_delta,
+                        "tools": changed_tools,
+                    });
+                    let _ = host::post_view_message(VIEW_ID, &delta.to_string());
+                }
+                task.report(0, None, Some("OMP 正在阅读并解释代码…"));
+                !task.is_cancelled()
+            };
         let result = omp::run_chat(
             &project,
             &selection.model,
@@ -691,17 +742,24 @@ impl Explainer {
         drop(push_delta);
         drop(task);
 
+        // 1.2 进程提前结束时，没有收到结束事件的工具按失败展示
+        for tool in tool_usages.iter_mut() {
+            if tool.success.is_none() {
+                tool.success = Some(false);
+            }
+        }
+
         // 3.5 写回本轮结果
         match result {
-            Ok(completion) => self.finish_success(ctx, thread_id, completion),
+            Ok(completion) => self.finish_success(ctx, thread_id, completion, tool_usages),
             Err(AgentError::Cancelled) => {
                 let partial = Partial::new(&content, &reasoning);
-                self.finish_failure(thread_id, ThreadStatus::Cancelled, "已取消本次解释。", partial);
+                self.finish_failure(thread_id, ThreadStatus::Cancelled, "已取消本次解释。", partial, tool_usages);
             }
             Err(AgentError::Failed(message)) => {
                 host::log(LogLevel::Warn, &format!("AI 代码解释：OMP 请求失败：{message}"));
                 let partial = Partial::new(&content, &reasoning);
-                self.finish_failure(thread_id, ThreadStatus::Error, &message, partial);
+                self.finish_failure(thread_id, ThreadStatus::Error, &message, partial, tool_usages);
             }
         }
         self.post_history(ctx);
@@ -710,10 +768,16 @@ impl Explainer {
     }
 
     /// 3.6 成功结束：记录回答并写入按项目隔离的历史会话
-    fn finish_success(&mut self, ctx: &Invocation, thread_id: u64, completion: Completion) {
+    fn finish_success(&mut self, ctx: &Invocation, thread_id: u64, completion: Completion, tools: Vec<ToolUsage>) {
         let has_answer = !completion.content.trim().is_empty() || !completion.reasoning.trim().is_empty();
         if !has_answer {
-            self.finish_failure(thread_id, ThreadStatus::Error, "模型没有返回内容，请重试或更换模型。", Partial::default());
+            self.finish_failure(
+                thread_id,
+                ThreadStatus::Error,
+                "模型没有返回内容，请重试或更换模型。",
+                Partial::default(),
+                tools,
+            );
             return;
         }
         let display_answer = if completion.content.trim().is_empty() {
@@ -729,6 +793,7 @@ impl Explainer {
         if let Some(turn) = thread.turns.last_mut() {
             turn.answer = display_answer;
             turn.reasoning = completion.reasoning;
+            turn.tools = tools;
         }
         thread.status = ThreadStatus::Done;
         thread.error = None;
@@ -746,8 +811,15 @@ impl Explainer {
         }
     }
 
-    /// 3.7 失败或取消结束：保留已收到的部分内容并记录原因
-    fn finish_failure(&mut self, thread_id: u64, status: ThreadStatus, message: &str, partial: Partial) {
+    /// 3.7 失败或取消结束：保留已收到的部分内容和工具记录并记录原因
+    fn finish_failure(
+        &mut self,
+        thread_id: u64,
+        status: ThreadStatus,
+        message: &str,
+        partial: Partial,
+        tools: Vec<ToolUsage>,
+    ) {
         let Some(thread) = self.thread.as_mut() else { return };
         if thread.id != thread_id {
             return;
@@ -755,6 +827,7 @@ impl Explainer {
         if let Some(turn) = thread.turns.last_mut() {
             turn.answer = partial.content;
             turn.reasoning = partial.reasoning;
+            turn.tools = tools;
         }
         thread.status = status;
         thread.error = Some(message.to_owned());
@@ -1288,6 +1361,7 @@ mod tests {
             &host.invocation(),
             thread_id,
             Completion { content: "这是解释".into(), reasoning: "先看入口".into() },
+            Vec::new(),
         );
         plugin.post_history(&host.invocation());
         let entries = history::list("/project");
@@ -1649,6 +1723,36 @@ mod tests {
         compacting.feed(r#"{"type":"auto_compaction_start","reason":"threshold","action":"compact"}"#);
         compacting.feed("\n");
         assert!(!compacting.finished);
+    }
+
+    #[test]
+    fn omp_stream_reports_tool_usage_updates() {
+        let mut stream = omp::OmpStream::new();
+        stream.feed(r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"read"}"#);
+        stream.feed("\n");
+        let started = std::mem::take(&mut stream.tool_updates);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].id, "c1");
+        assert_eq!(started[0].name, "read");
+        assert_eq!(started[0].duration_ms, None);
+        assert_eq!(started[0].success, None);
+
+        stream.feed(r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","isError":false}"#);
+        stream.feed("\n");
+        let ended = std::mem::take(&mut stream.tool_updates);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].name, "read");
+        assert_eq!(ended[0].success, Some(true));
+        assert!(ended[0].duration_ms.is_some());
+
+        stream.feed(r#"{"type":"tool_execution_start","toolCallId":"c2","toolName":"glob"}"#);
+        stream.feed("\n");
+        stream.feed(r#"{"type":"tool_execution_end","toolCallId":"c2","toolName":"glob","isError":true}"#);
+        stream.feed("\n");
+        let failed = std::mem::take(&mut stream.tool_updates);
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[1].name, "glob");
+        assert_eq!(failed[1].success, Some(false));
     }
 
     #[test]

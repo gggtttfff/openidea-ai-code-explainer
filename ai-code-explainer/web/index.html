@@ -16,6 +16,7 @@
     --border: var(--openidea-border, rgba(127, 127, 127, 0.28));
     --accent: var(--openidea-accent, #3574f0);
     --danger: var(--openidea-danger, #d1242f);
+    --success: var(--openidea-success, #1a7f37);
     --warning: var(--openidea-warning, #b45309);
     --radius: var(--openidea-radius-control, 6px);
     --mono: var(--openidea-font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
@@ -152,6 +153,16 @@
     background: var(--surface-elevated); border-radius: 0 var(--radius) var(--radius) 0;
     white-space: pre-wrap; word-break: break-word;
   }
+  .tools { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 2px 0 8px; }
+  .tool-item {
+    display: inline-block; max-width: 100%; padding: 1px 7px; border: 1px solid var(--border);
+    border-radius: 999px; background: var(--surface-elevated);
+    font-family: var(--mono); font-size: 11px; line-height: 1.5; color: var(--fg-muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tool-item.running { color: var(--accent); }
+  .tool-item.ok { color: var(--success); }
+  .tool-item.error { color: var(--danger); }
   .reasoning {
     margin: 4px 0 8px; border: 1px dashed var(--border); border-radius: var(--radius);
     padding: 4px 8px; background: var(--surface-elevated); font-size: 12px; color: var(--fg-muted);
@@ -311,6 +322,7 @@
     <p>直接打开侧边栏即可在底部输入问题提问；在编辑器中选中代码后右键选择「用 AI 解释代码」，或按 Ctrl+Alt+E；未选中时解释光标所在行。</p>
     <p>侧边栏打开后，在编辑器中选中代码会实时引用到输入框，点击引用前的 × 可取消引用；追问会带上引用的代码。</p>
     <p>解释会流式显示在这里，可在底部继续追问；有引用代码时输入框留空直接发送即解释引用代码；Enter 发送，Shift+Enter 换行。</p>
+    <p>解释过程中会简要展示调用的只读工具、耗时与执行结果。</p>
     <p>代码按模型上下文窗口自动限制长度，长对话接近上限时会自动压缩上下文。</p>
     <p>模型和思考强度来自本机 OMP；点击左上角历史图标可打开当前项目的历史会话。</p>
     <p>会话只读，不会修改项目文件。</p>
@@ -741,6 +753,37 @@
 
   /* ---------------------------------------------------------------- Turn views */
 
+  function formatDuration(ms) {
+    if (ms == null || Number.isNaN(Number(ms))) return '';
+    const value = Number(ms);
+    if (value < 1) return '<1ms';
+    if (value < 1000) return Math.round(value) + 'ms';
+    if (value < 60000) return (value / 1000).toFixed(1) + 's';
+    const totalSeconds = Math.round(value / 1000);
+    return Math.floor(totalSeconds / 60) + 'm' + (totalSeconds % 60) + 's';
+  }
+
+  function renderTools(container, tools) {
+    const list = Array.isArray(tools) ? tools : [];
+    if (!list.length) {
+      container.classList.add('hidden');
+      container.textContent = '';
+      return;
+    }
+    container.classList.remove('hidden');
+    container.textContent = '';
+    list.forEach((tool) => {
+      const item = document.createElement('span');
+      const state = tool.success === true ? 'ok' : tool.success === false ? 'error' : 'running';
+      item.className = 'tool-item ' + state;
+      const parts = [tool.name || '工具'];
+      if (tool.durationMs != null) parts.push(formatDuration(tool.durationMs));
+      parts.push(tool.success === true ? '成功' : tool.success === false ? '失败' : '运行中…');
+      item.textContent = parts.join(' · ');
+      container.appendChild(item);
+    });
+  }
+
   function createTurnView(turn, index) {
     const article = document.createElement('article');
     article.className = 'turn';
@@ -776,6 +819,10 @@
       article.appendChild(question);
     }
 
+    const toolsEl = document.createElement('div');
+    toolsEl.className = 'tools hidden';
+    article.appendChild(toolsEl);
+
     const details = document.createElement('details');
     details.className = 'reasoning hidden';
     const summary = document.createElement('summary');
@@ -796,7 +843,7 @@
     placeholder.className = 'placeholder';
     article.appendChild(placeholder);
 
-    const view = { article, label, copyBtn, details, summary, reasoningPre, answer, placeholder };
+    const view = { article, label, copyBtn, toolsEl, details, summary, reasoningPre, answer, placeholder };
     fillTurnView(view, turn, index);
     return view;
   }
@@ -806,6 +853,8 @@
     const answerText = turn.answer || '';
     const live = thread && (thread.status === 'streaming' || thread.status === 'pending') &&
       index === (thread.turns ? thread.turns.length - 1 : 0);
+
+    renderTools(view.toolsEl, turn.tools);
 
     if (reasoning) {
       view.details.classList.remove('hidden');
@@ -944,6 +993,14 @@
     const turn = thread.turns[index];
     if (message.content) turn.answer = (turn.answer || '') + message.content;
     if (message.reasoning) turn.reasoning = (turn.reasoning || '') + message.reasoning;
+    if (Array.isArray(message.tools) && message.tools.length) {
+      if (!Array.isArray(turn.tools)) turn.tools = [];
+      message.tools.forEach((update) => {
+        const existing = turn.tools.find((tool) => tool.id === update.id);
+        if (existing) Object.assign(existing, update);
+        else turn.tools.push(update);
+      });
+    }
     dirtyTurns.add(index);
     if (!framePending) {
       framePending = true;
