@@ -15,7 +15,7 @@ pub const OMP_PROGRAM: &str = "omp";
 /// 只允许三个只读内置工具，不加载 MCP、LSP、扩展、技能、规则或上下文文件。
 pub const READ_ONLY_TOOLS: &str = "read,grep,glob";
 /// 默认系统提示词。
-pub const DEFAULT_SYSTEM_PROMPT: &str = "你是一个只读的代码解释助手，读取理解代码后给出专业冷静的解释";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "你是一个只读的代码解释助手，读取理解代码后给出通俗易懂的解释";
 /// 默认思考强度。
 pub const DEFAULT_THINKING: &str = "high";
 /// 不知道模型上下文窗口时，单次发送的代码字符上限。
