@@ -42,7 +42,6 @@
     display: flex; align-items: center; gap: 6px; flex: none;
     padding: 6px 8px; border-bottom: 1px solid var(--border);
   }
-  .topbar-title { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .topbar-actions { display: flex; align-items: center; gap: 4px; flex: none; }
   .icon-btn {
     display: inline-flex; align-items: center; justify-content: center;
@@ -70,10 +69,6 @@
   .link-btn { border: none; background: transparent; color: var(--accent); padding: 0 2px; font-size: 12px; }
   .link-btn:hover { text-decoration: underline; }
 
-  .controls {
-    display: flex; gap: 6px; align-items: center; flex: none;
-    padding: 6px 8px; border-bottom: 1px solid var(--border);
-  }
   .select {
     min-width: 0; height: 26px; padding: 0 6px; font: inherit; font-size: 12px;
     color: var(--fg); background: var(--surface-input);
@@ -81,11 +76,11 @@
     border-radius: var(--radius); outline: none;
   }
   .select:focus { border-color: var(--openidea-focus-ring, var(--accent)); }
-  #model-select { flex: 1; }
-  #thinking-select { flex: none; width: 86px; }
+  #model-select { flex: 1 1 0; min-width: 0; padding: 0 4px; font-size: 11px; }
+  #thinking-select { flex: none; width: 74px; }
 
   .popover {
-    position: absolute; top: 84px; right: 8px; z-index: 30;
+    position: absolute; top: 46px; right: 8px; z-index: 30;
     width: min(300px, calc(100% - 16px));
     padding: 10px 12px; font-size: 12px; line-height: 1.65;
     background: var(--openidea-bg-elevated, var(--surface));
@@ -288,7 +283,10 @@
         <path d="M3 3v5h5m4-1v5l4 2"/>
       </svg>
     </button>
-    <div class="topbar-title">AI 代码解释</div>
+    <select id="model-select" class="select" aria-label="模型" title="模型" disabled>
+      <option value="">默认模型</option>
+    </select>
+    <select id="thinking-select" class="select hidden" aria-label="思考" title="思考"></select>
     <div class="topbar-actions">
       <!-- Icons: Lucide rotate-ccw / trash / circle-question-mark, via Iconify (https://icon-sets.iconify.design/) -->
       <button id="btn-retry" class="icon-btn" type="button" disabled title="重新解释" aria-label="重新解释">
@@ -310,13 +308,6 @@
       </button>
     </div>
   </header>
-
-  <div class="controls">
-    <select id="model-select" class="select" aria-label="模型" title="模型" disabled>
-      <option value="">默认模型</option>
-    </select>
-    <select id="thinking-select" class="select hidden" aria-label="思考" title="思考"></select>
-  </div>
 
   <div id="help-popover" class="popover hidden" role="tooltip">
     <p>直接打开侧边栏即可在底部输入问题提问；在编辑器中选中代码后右键选择「用 AI 解释代码」，或按 Ctrl+Alt+E；未选中时解释光标所在行。</p>
@@ -474,6 +465,7 @@
     const selected = prefs.model;
     if (!models.length) {
       modelSelect.innerHTML = '<option value="">默认模型</option>';
+      modelSelect.title = '默认模型';
       modelSelect.disabled = true;
       return;
     }
@@ -496,6 +488,7 @@
     const exists = models.some((model) => model.selector === selected);
     const fallback = models.some((model) => model.selector === prefs.defaultModel) ? prefs.defaultModel : models[0].selector;
     modelSelect.value = exists ? selected : fallback;
+    modelSelect.title = modelSelect.options[modelSelect.selectedIndex]?.textContent || '模型';
   }
 
   function renderThinkingSelect() {
@@ -1087,6 +1080,7 @@
   /* ---------------------------------------------------------------- Events */
 
   modelSelect.addEventListener('change', () => {
+    modelSelect.title = modelSelect.options[modelSelect.selectedIndex]?.textContent || '模型';
     post({ op: 'set-model', model: modelSelect.value });
   });
 
