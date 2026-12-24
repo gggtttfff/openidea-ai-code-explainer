@@ -1,7 +1,7 @@
 id = "pieory.ai-code-explainer"
 name = "AI 代码解释"
 version = "0.3.0"
-description = "选中代码后右键通过本机 OMP 只读 Agent 解释，并在右侧工具窗口流式展示，支持追问、实时选区引用、上下文压缩与历史会话。"
+description = "选中代码后右键或直接打开侧边栏向本机 OMP 只读 Agent 提问，在右侧工具窗口流式展示，支持追问、实时选区引用、上下文压缩与历史会话。"
 authors = ["Pieory"]
 license = "GPL-3.0-only"
 categories = ["ai", "tools"]

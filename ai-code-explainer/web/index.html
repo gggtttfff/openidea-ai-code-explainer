@@ -96,8 +96,10 @@
 
   #content { flex: 1; overflow-y: auto; padding: 10px 8px; }
   .empty {
-    height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px;
+    height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; padding: 24px;
   }
+  .empty-hint { color: var(--fg-muted); font-size: 12px; line-height: 1.6; text-align: center; max-width: 240px; }
   .empty-icon {
     width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;
     border: 1px solid var(--border); color: var(--fg-muted); font-family: var(--mono); font-size: 16px;
@@ -306,9 +308,9 @@
   </div>
 
   <div id="help-popover" class="popover hidden" role="tooltip">
-    <p>在编辑器中选中代码，右键选择「用 AI 解释代码」，或按 Ctrl+Alt+E；未选中时解释光标所在行。</p>
+    <p>直接打开侧边栏即可在底部输入问题提问；在编辑器中选中代码后右键选择「用 AI 解释代码」，或按 Ctrl+Alt+E；未选中时解释光标所在行。</p>
     <p>侧边栏打开后，在编辑器中选中代码会实时引用到输入框，点击引用前的 × 可取消引用；追问会带上引用的代码。</p>
-    <p>解释会流式显示在这里，可在底部继续追问；Enter 发送，Shift+Enter 换行。</p>
+    <p>解释会流式显示在这里，可在底部继续追问；有引用代码时输入框留空直接发送即解释引用代码；Enter 发送，Shift+Enter 换行。</p>
     <p>代码按模型上下文窗口自动限制长度，长对话接近上限时会自动压缩上下文。</p>
     <p>模型和思考强度来自本机 OMP；点击左上角历史图标可打开当前项目的历史会话。</p>
     <p>会话只读，不会修改项目文件。</p>
@@ -322,10 +324,11 @@
           <path d="m18 16l4-4l-4-4M6 8l-4 4l4 4m8.5-12l-5 16"/>
         </svg>
       </div>
+      <div class="empty-hint">直接输入问题提问，或在编辑器中选中代码后右键「用 AI 解释代码」</div>
     </section>
 
     <section id="thread" class="hidden">
-      <div class="context-card">
+      <div id="context-card" class="context-card">
         <div class="context-head">
           <span id="ctx-path" class="ctx-path"></span>
           <span id="ctx-meta" class="ctx-meta"></span>
@@ -509,15 +512,17 @@
       referenceLocation.textContent = '';
       referencePreview.textContent = '';
       referenceBar.removeAttribute('title');
-      return;
+    } else {
+      const line = reference.startLine === reference.endLine
+        ? ':' + reference.startLine
+        : ':' + reference.startLine + '-' + reference.endLine;
+      referenceLocation.textContent = baseName(reference.path) + line;
+      referencePreview.textContent = reference.preview || '';
+      referenceBar.title = (reference.path || '') + line + '\n' + (reference.code || '');
+      referenceBar.classList.remove('hidden');
     }
-    const line = reference.startLine === reference.endLine
-      ? ':' + reference.startLine
-      : ':' + reference.startLine + '-' + reference.endLine;
-    referenceLocation.textContent = baseName(reference.path) + line;
-    referencePreview.textContent = reference.preview || '';
-    referenceBar.title = (reference.path || '') + line + '\n' + (reference.code || '');
-    referenceBar.classList.remove('hidden');
+    questionEl.placeholder = reference ? '输入问题，留空直接发送将解释引用代码' : '输入问题…';
+    updateSendButton();
   }
 
   /* ---------------------------------------------------------------- History */
@@ -545,16 +550,17 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'history-item';
+      const hasPath = !!(item.path || '').trim();
       const lines = item.startLine === item.endLine ? 'L' + item.startLine : 'L' + item.startLine + '–' + item.endLine;
       const top = document.createElement('div');
       top.className = 'hi-top';
       const file = document.createElement('span');
       file.className = 'hi-file';
-      file.textContent = baseName(item.path);
+      file.textContent = hasPath ? baseName(item.path) : '通用问答';
       file.title = item.path || '';
       const lineSpan = document.createElement('span');
       lineSpan.className = 'hi-lines';
-      lineSpan.textContent = lines;
+      lineSpan.textContent = hasPath ? lines : '';
       const time = document.createElement('span');
       time.className = 'hi-time';
       time.textContent = formatTime(item.updatedAt || item.createdAt);
@@ -743,7 +749,7 @@
     head.className = 'turn-head';
     const label = document.createElement('span');
     label.className = 'turn-label' + (turn.question ? ' question' : '');
-    label.textContent = turn.question ? '追问' : '解释';
+    label.textContent = turn.question ? (index === 0 ? '提问' : '追问') : '解释';
     head.appendChild(label);
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
@@ -846,8 +852,15 @@
 
   /* ---------------------------------------------------------------- Rendering */
 
+  function isQuestionThread() {
+    return !!(thread && thread.turns && thread.turns[0] && thread.turns[0].question);
+  }
+
   function renderHeader() {
     const busy = thread && (thread.status === 'pending' || thread.status === 'streaming');
+    const retryLabel = isQuestionThread() ? '重新回答' : '重新解释';
+    retryBtn.title = retryLabel;
+    retryBtn.setAttribute('aria-label', retryLabel);
     retryBtn.disabled = !thread || busy;
     clearBtn.disabled = !thread;
   }
@@ -863,6 +876,7 @@
     emptyEl.classList.add('hidden');
     threadEl.classList.remove('hidden');
 
+    $('context-card').classList.toggle('hidden', !(thread.path || thread.code));
     $('ctx-path').textContent = thread.path || '';
     $('ctx-path').title = thread.path || '';
     const lines = thread.startLine === thread.endLine
@@ -877,7 +891,8 @@
     codeBtn.setAttribute('aria-label', codeBtn.title);
 
     if (thread.status === 'error' || thread.status === 'cancelled') {
-      errorTextEl.textContent = thread.error || (thread.status === 'cancelled' ? '已取消本次解释。' : '解释失败');
+      errorTextEl.textContent = thread.error || (thread.status === 'cancelled' ? '已取消本次生成。' : '生成失败');
+      $('error-retry').textContent = isQuestionThread() ? '重新回答' : '重新解释';
       errorBoxEl.classList.remove('hidden');
       const hintSettings = /权限|设置|omp|模型|OMP/i.test(thread.error || '');
       $('error-settings').classList.toggle('hidden', !hintSettings);
@@ -888,10 +903,22 @@
     rebuildTurns();
   }
 
+  function canAsk() {
+    return !thread || thread.status === 'done';
+  }
+
+  function hasDraft() {
+    return !!questionEl.value.trim() || !!reference;
+  }
+
+  function updateSendButton() {
+    sendBtn.disabled = !(canAsk() && hasDraft());
+  }
+
   function renderComposer() {
-    const ready = !!(thread && thread.status === 'done');
+    const ready = canAsk();
     questionEl.disabled = !ready;
-    sendBtn.disabled = !ready || !questionEl.value.trim();
+    updateSendButton();
   }
 
   function scrollToBottomIfNeeded(force) {
@@ -965,6 +992,9 @@
       autoScroll = true;
     }
     renderAll(thread && thread.id !== previousId);
+    if (!thread && !historyOpen) {
+      requestAnimationFrame(() => questionEl.focus());
+    }
   }
 
   openidea.onMessage((text) => {
@@ -1075,7 +1105,7 @@
 
   function sendQuestion() {
     const question = questionEl.value.trim();
-    if (!question || !thread || thread.status !== 'done') return;
+    if (!canAsk() || (!question && !reference)) return;
     questionEl.value = '';
     autoSizeTextarea();
     sendBtn.disabled = true;
@@ -1093,7 +1123,7 @@
 
   questionEl.addEventListener('input', () => {
     autoSizeTextarea();
-    sendBtn.disabled = !(thread && thread.status === 'done' && questionEl.value.trim());
+    updateSendButton();
   });
 
   function autoSizeTextarea() {

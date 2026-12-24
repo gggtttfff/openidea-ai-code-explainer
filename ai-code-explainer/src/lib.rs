@@ -20,6 +20,8 @@ const VIEW_ID: &str = "explainer";
 const OMP_OVERLAY_FILE: &str = "omp-config.yml";
 /// 输入框引用的代码预览字符数。
 const SELECTION_PREVIEW_CHARS: usize = 8;
+/// 输入框为空但引用了代码时的默认问题。
+const DEFAULT_REFERENCE_QUESTION: &str = "请解释这段代码";
 
 /// 一次追问或一次初始解释。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -222,8 +224,10 @@ impl Views for Explainer {
                     .unwrap_or("")
                     .trim()
                     .to_owned();
-                if !question.is_empty() {
-                    let reference = self.live_selection.clone();
+                let reference = self.live_selection.clone();
+                // 1.1 空问题但有引用代码时用默认追问；两者都没有则忽略
+                if !question.is_empty() || reference.is_some() {
+                    let question = if question.is_empty() { DEFAULT_REFERENCE_QUESTION.to_owned() } else { question };
                     self.ask(question, reference, ctx)?;
                 }
             }
@@ -306,16 +310,47 @@ impl Explainer {
         Ok(())
     }
 
-    /// 2.1 重新解释当前选中的代码，清空追问历史并复用当前历史条目
+    /// 2.1 重新生成：解释代码的会话重发代码，直接提问的会话重答最后一条问题
     fn retry(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        let Some(thread) = self.thread.as_mut() else {
-            self.post_toast("没有可重新解释的内容");
+        let Some(thread) = self.thread.as_ref() else {
+            self.post_toast("没有可重新生成的内容");
             return Ok(());
         };
         if matches!(thread.status, ThreadStatus::Streaming | ThreadStatus::Pending) {
             self.post_toast("正在生成中，请稍候");
             return Ok(());
         }
+
+        // 1.1 直接提问创建的会话：重答最后一条问题，保留已有轮次
+        if thread.turns.first().is_some_and(|turn| turn.question.is_some()) {
+            let Some(last_index) = thread.turns.iter().rposition(|turn| turn.question.is_some()) else {
+                self.post_toast("没有可重新回答的问题");
+                return Ok(());
+            };
+            let question = thread.turns[last_index].question.clone().unwrap_or_default();
+            let reference = if last_index == 0 { thread_reference(thread) } else { None };
+            let id = thread.id;
+            let Some(thread) = self.thread.as_mut() else {
+                return Ok(());
+            };
+            thread.error = None;
+            thread.status = ThreadStatus::Pending;
+            if let Some(turn) = thread.turns.get_mut(last_index) {
+                turn.answer.clear();
+                turn.reasoning.clear();
+            }
+            // 1.1.1 首轮提问重答时换新 OMP 会话，后续追问沿用原会话保留上下文
+            if last_index == 0 {
+                thread.omp_session_id = make_session_id(id, &thread.path);
+            }
+            self.pending_prompt = Some(question_prompt(&question, reference.as_ref()));
+            return self.run_stream(ctx);
+        }
+
+        // 2.1 重新解释当前选中的代码，清空追问历史并复用当前历史条目
+        let Some(thread) = self.thread.as_mut() else {
+            return Ok(());
+        };
         thread.error = None;
         thread.status = ThreadStatus::Pending;
         thread.turns = vec![Turn::new(None)];
@@ -324,10 +359,12 @@ impl Explainer {
         self.run_stream(ctx)
     }
 
-    /// 2.2 在已有会话上追加一条追问；引用当前选区时把代码一并带给模型
+    /// 2.2 在已有会话上追加一条追问；没有会话时按提问新建；引用当前选区时把代码一并带给模型
     fn ask(&mut self, question: String, reference: Option<SelectionRef>, ctx: &Invocation) -> Result<(), Error> {
+        if self.thread.is_none() {
+            return self.start_question_thread(question, reference, ctx);
+        }
         let Some(thread) = self.thread.as_ref() else {
-            self.post_toast("请先选中代码并用 AI 解释");
             return Ok(());
         };
         match thread.status {
@@ -337,7 +374,7 @@ impl Explainer {
                 return Ok(());
             }
             ThreadStatus::Error | ThreadStatus::Cancelled => {
-                self.post_toast("上一轮没有成功，请先重新解释");
+                self.post_toast("上一轮没有成功，请先重新生成");
                 return Ok(());
             }
         }
@@ -348,6 +385,44 @@ impl Explainer {
         thread.error = None;
         self.pending_prompt = Some(question_prompt(&question, reference.as_ref()));
         thread.turns.push(Turn::new(Some(question)));
+        self.run_stream(ctx)
+    }
+
+    /// 2.2.1 没有会话时直接提问：有引用选区就带上代码上下文，否则创建通用问答
+    fn start_question_thread(
+        &mut self,
+        question: String,
+        reference: Option<SelectionRef>,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        // 1.1 根据引用选区准备线程上下文
+        self.next_id += 1;
+        let id = self.next_id;
+        let path = reference.as_ref().map(|item| item.path.clone()).unwrap_or_default();
+        let omp_session_id = make_session_id(id, &path);
+        let (language, start_line, end_line, code, truncated) = match reference.as_ref() {
+            Some(item) => (item.language.clone(), item.start_line, item.end_line, item.code.clone(), item.truncated),
+            None => (String::new(), 0, 0, String::new(), false),
+        };
+        self.pending_prompt = Some(question_prompt(&question, reference.as_ref()));
+        self.thread = Some(Thread {
+            id,
+            path,
+            language,
+            start_line,
+            end_line,
+            code,
+            truncated,
+            status: ThreadStatus::Pending,
+            error: None,
+            turns: vec![Turn::new(Some(question))],
+            omp_session_id,
+            history_id: None,
+            created_at: 0,
+            model: String::new(),
+            thinking: String::new(),
+        });
+        // 1.2 run_stream 会先切到 streaming 再推送快照，页面不会把它当成待解释会话
         self.run_stream(ctx)
     }
 
@@ -917,6 +992,23 @@ fn preview_chars(code: &str, limit: usize) -> String {
     output.trim_end().to_owned()
 }
 
+/// 5.1.4 从会话保存的代码上下文还原选区引用，供首轮提问重试时再次带上代码
+fn thread_reference(thread: &Thread) -> Option<SelectionRef> {
+    if thread.code.is_empty() {
+        return None;
+    }
+    Some(SelectionRef {
+        path: thread.path.clone(),
+        language: thread.language.clone(),
+        start_line: thread.start_line,
+        end_line: thread.end_line,
+        preview: preview_chars(&thread.code, SELECTION_PREVIEW_CHARS),
+        key: format!("thread-{}", thread.id),
+        code: thread.code.clone(),
+        truncated: thread.truncated,
+    })
+}
+
 /// 5.3.1 追问附带当前引用选区时的完整提示词
 fn question_prompt(question: &str, reference: Option<&SelectionRef>) -> String {
     let Some(reference) = reference else {
@@ -1386,6 +1478,88 @@ mod tests {
         let selection = last_of_type(&host, "selection");
         assert_eq!(selection["selection"]["preview"], "main()");
         assert_eq!(selection["selection"]["startLine"], 1);
+    }
+
+    #[test]
+    fn asking_without_thread_starts_general_question() {
+        let host = install_host();
+        install_omp(&host);
+        // 没有打开项目时 run_stream 提前失败，便于检查提问阶段构造的线程与提示词
+        host.set_project_root(None);
+
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ask", "question": "这个项目是做什么的？"}));
+
+        let snapshot = last_snapshot(&host);
+        assert_eq!(snapshot["thread"]["path"], "");
+        assert_eq!(snapshot["thread"]["code"], "");
+        assert_eq!(snapshot["thread"]["turns"][0]["question"], "这个项目是做什么的？");
+        assert_eq!(snapshot["thread"]["error"], "OMP 需要在已打开的项目窗口中使用，请打开项目后重试。");
+        assert_eq!(plugin.pending_prompt.as_deref(), Some("这个项目是做什么的？"));
+
+        // 重新回答直接提问的会话时，不改成解释代码
+        send_view_message(&mut plugin, &host, json!({"op": "retry"}));
+        let snapshot = last_snapshot(&host);
+        assert_eq!(snapshot["thread"]["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(plugin.pending_prompt.as_deref(), Some("这个项目是做什么的？"));
+    }
+
+    #[test]
+    fn asking_without_thread_uses_live_selection_reference() {
+        let host = install_host();
+        install_omp(&host);
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n    let value = 1;\n}\n", &[(1, 4, 1, 18)]);
+
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ready"}));
+        host.set_project_root(None);
+        send_view_message(&mut plugin, &host, json!({"op": "ask", "question": "这行有什么用？"}));
+
+        let snapshot = last_snapshot(&host);
+        assert_eq!(snapshot["thread"]["path"], "/project/src/main.rs");
+        assert_eq!(snapshot["thread"]["code"], "let value = 1;");
+        assert_eq!(snapshot["thread"]["startLine"], 2);
+        assert_eq!(snapshot["thread"]["turns"][0]["question"], "这行有什么用？");
+
+        let prompt = plugin.pending_prompt.clone().unwrap_or_default();
+        assert!(prompt.contains("文件：/project/src/main.rs"));
+        assert!(prompt.contains("let value = 1;"));
+        assert!(prompt.contains("问题：这行有什么用？"));
+
+        // 重新回答首轮提问仍带上保存的选区代码
+        send_view_message(&mut plugin, &host, json!({"op": "retry"}));
+        assert!(plugin.pending_prompt.as_deref().unwrap_or_default().contains("let value = 1;"));
+        let snapshot = last_snapshot(&host);
+        assert_eq!(snapshot["thread"]["turns"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_question_can_send_with_referenced_selection() {
+        let host = install_host();
+        install_omp(&host);
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n    let value = 1;\n}\n", &[(1, 4, 1, 18)]);
+
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ready"}));
+        host.set_project_root(None);
+        send_view_message(&mut plugin, &host, json!({"op": "ask", "question": "   "}));
+
+        let snapshot = last_snapshot(&host);
+        assert_eq!(snapshot["thread"]["code"], "let value = 1;");
+        assert_eq!(snapshot["thread"]["turns"][0]["question"], "请解释这段代码");
+        let prompt = plugin.pending_prompt.clone().unwrap_or_default();
+        assert!(prompt.contains("let value = 1;"));
+        assert!(prompt.contains("问题：请解释这段代码"));
+    }
+
+    #[test]
+    fn empty_question_without_reference_is_ignored() {
+        let host = install_host();
+        install_omp(&host);
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ask", "question": ""}));
+        assert!(plugin.thread.is_none());
+        assert!(plugin.pending_prompt.is_none());
     }
 
     #[test]

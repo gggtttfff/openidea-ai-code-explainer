@@ -309,7 +309,7 @@ pub fn append_system_prompt(system_prompt: &str) -> String {
     let base = if base.is_empty() { DEFAULT_SYSTEM_PROMPT } else { base };
     format!(
         "{base}\n\n\
-         当前会话由用户在 OpenIDEA 编辑器中选中代码后交互式发起，只用于只读的代码解释与问答。\n\
+         当前会话由用户在 OpenIDEA 的 AI 代码解释面板中交互式发起，可能附带选中的代码，也可能是直接提问。\n\
          你只能使用 read、grep、glob 三个只读工具查看项目内文件来补充上下文；不要修改、创建或删除文件，也不要尝试执行命令。\n\
          回答使用 Markdown：先用一两句话概括整体目的，再分点解释关键逻辑、边界条件和潜在风险，不要大段复述原代码。"
     )
