@@ -2,6 +2,7 @@
 name = "openidea-ai-code-explainer"
 version = "0.2.0"
 edition = "2024"
+license = "GPL-3.0-only"
 publish = false
 
 # 插件独立构建（target wasm32-wasip2），不继承任何工作区。
