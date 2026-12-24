@@ -4,9 +4,11 @@ mod history;
 mod omp;
 mod prefs;
 
+use openidea_plugin::host::fs;
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Document, Error, Invocation, LogLevel, NotificationLevel, Plugin, Range, host, register_plugin,
+    Context, Document, Error, Event, EventKind, Invocation, LogLevel, NotificationLevel, Plugin, Range, host,
+    register_plugin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +16,10 @@ use crate::omp::{AgentError, Completion, DEFAULT_SYSTEM_PROMPT, DEFAULT_THINKING
 
 /// 与 `plugin.toml` 中 `[[contributes.views]]` 的 id 一致。
 const VIEW_ID: &str = "explainer";
-/// 单次发送给模型的代码上限，超出部分截断，避免一次请求过大。
-const MAX_CODE_CHARS: usize = 20_000;
+/// OMP 覆盖配置文件名，写在插件数据目录。
+const OMP_OVERLAY_FILE: &str = "omp-config.yml";
+/// 输入框引用的代码预览字符数。
+const SELECTION_PREVIEW_CHARS: usize = 8;
 
 /// 一次追问或一次初始解释。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +91,22 @@ struct CapturedSelection {
     truncated: bool,
 }
 
+/// 输入框里引用的当前编辑器选区。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRef {
+    pub path: String,
+    pub language: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub code: String,
+    /// 选中代码前 8 个字符，供输入框展示。
+    pub preview: String,
+    /// 选区签名，用于去重和取消引用。
+    pub key: String,
+    pub truncated: bool,
+}
+
 /// 已收到的部分流式内容。
 #[derive(Default)]
 struct Partial {
@@ -106,9 +126,26 @@ pub struct Explainer {
     next_id: u64,
     thread: Option<Thread>,
     catalog: Option<omp::Catalog>,
+    /// 已订阅编辑器事件。
+    subscribed: bool,
+    /// 当前输入框引用的选区。
+    live_selection: Option<SelectionRef>,
+    /// 用户点 × 删除过的选区签名，选区变化后重置。
+    dismissed_selection: Option<String>,
+    /// 上次处理过的选区签名（含空选区），避免光标微动重复读取文档。
+    last_selection_signature: Option<String>,
+    /// 页面当前是否显示着引用。
+    web_selection_shown: bool,
+    /// 本轮追问已拼好引用上下文的提示词。
+    pending_prompt: Option<String>,
 }
 
 impl Plugin for Explainer {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        self.subscribe_editor_events();
+        Ok(())
+    }
+
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "explain" => {
@@ -116,6 +153,16 @@ impl Plugin for Explainer {
                 Ok(None)
             }
             _ => Err(Error::NotFound(format!("command {id}"))),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let selection_changed = events.iter().any(|event| {
+            matches!(event, Event::EditorFocused(_))
+                || matches!(event, Event::Other { kind, .. } if kind == "caret-moved")
+        });
+        if selection_changed {
+            self.refresh_live_selection(ctx);
         }
     }
 }
@@ -142,6 +189,7 @@ impl Views for Explainer {
         let operation = message.get("op").and_then(|value| value.as_str()).unwrap_or("");
         match operation {
             "ready" => {
+                self.subscribe_editor_events();
                 if let Err(message) = self.ensure_catalog(ctx) {
                     self.post_toast(format!("读取 OMP 模型列表失败：{message}"));
                 }
@@ -149,6 +197,10 @@ impl Views for Explainer {
                 self.post_preferences();
                 self.post_snapshot();
                 self.post_history(ctx);
+                // 页面重新加载后强制重推一次当前选区
+                self.last_selection_signature = None;
+                self.web_selection_shown = false;
+                self.refresh_live_selection(ctx);
             }
             "explain" => {
                 let request_id = message.get("requestId").and_then(|value| value.as_u64());
@@ -171,8 +223,12 @@ impl Views for Explainer {
                     .trim()
                     .to_owned();
                 if !question.is_empty() {
-                    self.ask(question, ctx)?;
+                    let reference = self.live_selection.clone();
+                    self.ask(question, reference, ctx)?;
                 }
+            }
+            "dismiss-selection" => {
+                self.dismiss_selection(message.get("key").and_then(|value| value.as_str()));
             }
             "copy" => {
                 let text = message.get("text").and_then(|value| value.as_str()).unwrap_or("");
@@ -215,7 +271,8 @@ impl Explainer {
         let editor = ctx.editor().ok_or_else(|| Error::Failed("当前没有打开的编辑器，请先打开文件并选中代码".into()))?;
         let document = editor.document()?;
         let selections = editor.selections()?;
-        let captured = capture_selection(&document, &selections)?;
+        let limit = self.code_char_limit();
+        let captured = capture_selection(&document, &selections, limit)?;
 
         // 1.2 创建会话并生成 OMP 会话 ID
         self.next_id += 1;
@@ -263,11 +320,12 @@ impl Explainer {
         thread.status = ThreadStatus::Pending;
         thread.turns = vec![Turn::new(None)];
         thread.omp_session_id = make_session_id(thread.id, &thread.path);
+        self.pending_prompt = None;
         self.run_stream(ctx)
     }
 
-    /// 2.2 在已有会话上追加一条追问
-    fn ask(&mut self, question: String, ctx: &Invocation) -> Result<(), Error> {
+    /// 2.2 在已有会话上追加一条追问；引用当前选区时把代码一并带给模型
+    fn ask(&mut self, question: String, reference: Option<SelectionRef>, ctx: &Invocation) -> Result<(), Error> {
         let Some(thread) = self.thread.as_ref() else {
             self.post_toast("请先选中代码并用 AI 解释");
             return Ok(());
@@ -288,6 +346,7 @@ impl Explainer {
         };
         thread.status = ThreadStatus::Pending;
         thread.error = None;
+        self.pending_prompt = Some(question_prompt(&question, reference.as_ref()));
         thread.turns.push(Turn::new(Some(question)));
         self.run_stream(ctx)
     }
@@ -350,6 +409,120 @@ impl Explainer {
         self.post_preferences();
     }
 
+    /// 2.6 订阅光标与焦点事件，用于实时引用编辑器选区
+    fn subscribe_editor_events(&mut self) {
+        if self.subscribed {
+            return;
+        }
+        let mut complete = true;
+        for kind in [EventKind::CaretMoved, EventKind::EditorFocused] {
+            if let Err(error) = host::subscribe(kind) {
+                complete = false;
+                host::log(
+                    LogLevel::Warn,
+                    &format!("AI 代码解释：订阅 {} 事件失败（需要 events 权限）：{error}", kind.name()),
+                );
+            }
+        }
+        self.subscribed = complete;
+    }
+
+    /// 2.7 按当前模型的上下文窗口计算代码字符上限
+    fn code_char_limit(&self) -> usize {
+        let catalog = self.catalog.clone().unwrap_or_default();
+        let preferences = prefs::load();
+        let selection = omp::resolve_selection(&catalog, &preferences.model, &preferences.thinking);
+        omp::code_char_limit(selection.context_window)
+    }
+
+    /// 2.8 写入本次运行的 OMP 压缩覆盖配置，失败时返回 None 并记日志
+    fn write_omp_overlay(&self, context_window: u64) -> Option<String> {
+        let dir = match fs::plugin_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("AI 代码解释：无法定位插件目录：{error}"));
+                return None;
+            }
+        };
+        let separator = if dir.contains('\\') { '\\' } else { '/' };
+        let path = format!("{}{}{}", dir.trim_end_matches(['/', '\\']), separator, OMP_OVERLAY_FILE);
+        let text = omp::compaction_overlay(context_window);
+        match fs::write_file(&path, &text) {
+            Ok(()) => Some(path),
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("AI 代码解释：写入 OMP 压缩配置失败：{error}"));
+                None
+            }
+        }
+    }
+
+    /// 2.9 读取当前编辑器的选区并推给侧边栏输入框
+    fn refresh_live_selection(&mut self, ctx: &Invocation) {
+        let Some(editor) = ctx.editor() else {
+            self.clear_live_selection();
+            return;
+        };
+        let Ok(selections) = editor.selections() else {
+            return;
+        };
+        let path = editor.path();
+        let signature = selection_signature(&path, &selections);
+        if self.last_selection_signature.as_deref() == Some(signature.as_str()) {
+            return;
+        }
+        self.last_selection_signature = Some(signature);
+        let Ok(document) = editor.document() else {
+            return;
+        };
+        let limit = self.code_char_limit();
+        let reference = capture_reference(&path, &editor.language(), &document, &selections, limit);
+        let Some(reference) = reference else {
+            self.live_selection = None;
+            self.dismissed_selection = None;
+            self.post_selection(None);
+            return;
+        };
+        if self.dismissed_selection.as_deref() == Some(reference.key.as_str()) {
+            self.live_selection = None;
+            return;
+        }
+        self.dismissed_selection = None;
+        self.live_selection = Some(reference.clone());
+        self.post_selection(Some(&reference));
+    }
+
+    /// 2.10 选区清空时同步清空输入框引用
+    fn clear_live_selection(&mut self) {
+        self.live_selection = None;
+        self.dismissed_selection = None;
+        self.last_selection_signature = None;
+        self.post_selection(None);
+    }
+
+    /// 2.11 用户点 × 删除引用：记下该选区签名，选区不变时不再显示
+    fn dismiss_selection(&mut self, key: Option<&str>) {
+        let key = self
+            .live_selection
+            .take()
+            .map(|reference| reference.key)
+            .or_else(|| key.map(str::to_owned));
+        self.dismissed_selection = key;
+        self.web_selection_shown = false;
+    }
+
+    /// 2.12 把当前选区推给页面；同一状态不重复推送
+    fn post_selection(&mut self, selection: Option<&SelectionRef>) {
+        let shown = selection.is_some();
+        if !shown && !self.web_selection_shown {
+            return;
+        }
+        let message = serde_json::json!({ "type": "selection", "selection": selection });
+        if let Err(error) = host::post_view_message(VIEW_ID, &message.to_string()) {
+            host::log(LogLevel::Debug, &format!("AI 代码解释：推送选区失败：{error}"));
+        }
+        self.web_selection_shown = shown;
+    }
+
     /// 3.1 调用 OMP 只读 Agent 并把增量推给页面
     fn run_stream(&mut self, ctx: &Invocation) -> Result<(), Error> {
         let Some((thread_id, turn_index)) =
@@ -371,17 +544,33 @@ impl Explainer {
         let catalog = self.catalog.clone().unwrap_or_default();
         let selection = omp::resolve_selection(&catalog, &preferences.model, &preferences.thinking);
         let system_prompt = current_system_prompt();
+
+        // 3.3 首轮解释按实际模型的上下文窗口重新截断代码，避免超出窗口
+        let code_limit = omp::code_char_limit(selection.context_window);
+        if let Some(thread) = self.thread.as_mut() {
+            let initial_turn = thread.turns.len() == 1 && thread.turns[0].question.is_none();
+            if initial_turn && thread.code.chars().count() > code_limit {
+                let (code, truncated) = truncate_code(&thread.code, code_limit);
+                thread.code = code;
+                thread.truncated = thread.truncated || truncated;
+            }
+        }
+        let pending_prompt = self.pending_prompt.take();
         let Some((session_id, prompt)) = self.thread.as_ref().map(|thread| {
-            let prompt = match thread.turns.last().and_then(|turn| turn.question.as_ref()) {
-                Some(question) => question.clone(),
-                None => initial_prompt(thread),
+            let prompt = match pending_prompt {
+                Some(prompt) => prompt,
+                None => match thread.turns.last().and_then(|turn| turn.question.as_ref()) {
+                    Some(question) => question.clone(),
+                    None => initial_prompt(thread),
+                },
             };
             (thread.omp_session_id.clone(), prompt)
         }) else {
             return Ok(());
         };
+        let overlay_path = self.write_omp_overlay(selection.context_window);
 
-        // 3.3 标记正在生成并记录本次模型选择
+        // 3.4 标记正在生成并记录本次模型选择
         if let Some(thread) = self.thread.as_mut() {
             thread.status = ThreadStatus::Streaming;
             thread.error = None;
@@ -390,11 +579,15 @@ impl Explainer {
         }
         self.post_snapshot();
 
-        // 3.4 开启后台任务，流式拉取回答
+        // 3.5 开启后台任务，流式拉取回答
         let task = host::begin_task("OMP 正在解释代码", true);
         let mut content = String::new();
         let mut reasoning = String::new();
-        let mut push_delta = |content_delta: &str, reasoning_delta: &str| {
+        let mut push_delta = |content_delta: &str, reasoning_delta: &str, notice: Option<&str>| {
+            if let Some(notice) = notice {
+                let toast = serde_json::json!({ "type": "toast", "message": notice });
+                let _ = host::post_view_message(VIEW_ID, &toast.to_string());
+            }
             if !content_delta.is_empty() || !reasoning_delta.is_empty() {
                 content.push_str(content_delta);
                 reasoning.push_str(reasoning_delta);
@@ -417,6 +610,7 @@ impl Explainer {
             &system_prompt,
             &session_id,
             &prompt,
+            overlay_path.as_deref(),
             &mut push_delta,
         );
         drop(push_delta);
@@ -600,7 +794,7 @@ fn default_thinking_for(thinking_options: &[String]) -> String {
 }
 
 /// 5.1 提取选区；没有选中内容时退回光标所在行
-fn capture_selection(document: &Document, selections: &[Range]) -> Result<CapturedSelection, Error> {
+fn capture_selection(document: &Document, selections: &[Range], limit: usize) -> Result<CapturedSelection, Error> {
     let mut pieces: Vec<String> = Vec::new();
     let mut start_line = u32::MAX;
     let mut end_line = 0u32;
@@ -634,13 +828,115 @@ fn capture_selection(document: &Document, selections: &[Range]) -> Result<Captur
     }
 
     let joined = pieces.join("\n\n");
-    let (code, truncated) = truncate_code(&joined, MAX_CODE_CHARS);
+    let (code, truncated) = truncate_code(&joined, limit);
     Ok(CapturedSelection {
         code,
         start_line: start_line.saturating_add(1),
         end_line: end_line.saturating_add(1),
         truncated,
     })
+}
+
+/// 5.1.1 计算选区签名：文件路径 + 每个选区的起止位置，用于去重和取消引用
+fn selection_signature(path: &str, selections: &[Range]) -> String {
+    let mut signature = path.to_owned();
+    for range in selections {
+        signature.push_str(&format!(
+            "|{}:{}-{}:{}",
+            range.start.line, range.start.character, range.end.line, range.end.character
+        ));
+    }
+    signature
+}
+
+/// 5.1.2 提取当前真实选区作为输入框引用；光标或空白选区返回 None
+fn capture_reference(
+    path: &str,
+    language: &str,
+    document: &Document,
+    selections: &[Range],
+    limit: usize,
+) -> Option<SelectionRef> {
+    let mut pieces: Vec<String> = Vec::new();
+    let mut start_line = u32::MAX;
+    let mut end_line = 0u32;
+    for range in selections {
+        let selected = document.text_in(*range)?;
+        if selected.trim().is_empty() {
+            continue;
+        }
+        pieces.push(selected.to_owned());
+        let start = range.start.line;
+        // 选区结束在下一行行首时，不应把下一行算进引用范围
+        let mut end = range.end.line;
+        if range.end.character == 0 && end > start {
+            end -= 1;
+        }
+        start_line = start_line.min(start);
+        end_line = end_line.max(end);
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    let joined = pieces.join("\n\n");
+    let (code, truncated) = truncate_code(&joined, limit);
+    let preview = preview_chars(&joined, SELECTION_PREVIEW_CHARS);
+    Some(SelectionRef {
+        path: path.to_owned(),
+        language: language.to_owned(),
+        start_line: start_line.saturating_add(1),
+        end_line: end_line.saturating_add(1),
+        code,
+        preview,
+        key: selection_signature(path, selections),
+        truncated,
+    })
+}
+
+/// 5.1.3 取代码前若干字符作预览：折叠空白为单空格并去掉首尾空白
+fn preview_chars(code: &str, limit: usize) -> String {
+    let mut output = String::new();
+    let mut count = 0usize;
+    let mut last_was_space = false;
+    for ch in code.trim().chars() {
+        let ch = if ch.is_whitespace() { ' ' } else { ch };
+        if ch == ' ' {
+            if last_was_space {
+                continue;
+            }
+            last_was_space = true;
+        } else {
+            last_was_space = false;
+        }
+        output.push(ch);
+        count += 1;
+        if count >= limit {
+            break;
+        }
+    }
+    output.trim_end().to_owned()
+}
+
+/// 5.3.1 追问附带当前引用选区时的完整提示词
+fn question_prompt(question: &str, reference: Option<&SelectionRef>) -> String {
+    let Some(reference) = reference else {
+        return question.to_owned();
+    };
+    let language = if reference.language.trim().is_empty() { "text" } else { reference.language.trim() };
+    let fence = code_fence(&reference.code);
+    let truncated_note = if reference.truncated { "\n（代码过长，已截断为前面的部分）" } else { "" };
+    format!(
+        "关于下面这段选中的代码：\n\n\
+         文件：{path}\n\
+         语言：{language}\n\
+         行号：{start}-{end}（从 1 开始）{truncated_note}\n\n\
+         {fence}{language}\n{code}\n{fence}\n\n\
+         问题：{question}\n",
+        path = reference.path,
+        start = reference.start_line,
+        end = reference.end_line,
+        code = reference.code,
+    )
 }
 
 /// 5.2 超长代码按字符截断，避免切断 UTF-8
@@ -715,7 +1011,7 @@ mod tests {
     use openidea_plugin::mock::MockHost;
     use serde_json::{Value, json};
 
-    const CAPS: &[&str] = &["editor.read", "project.read", "process:omp", "clipboard"];
+    const CAPS: &[&str] = &["editor.read", "project.read", "process:omp", "clipboard", "events"];
 
     fn install_host() -> MockHost {
         MockHost::install().with_capabilities(CAPS)
@@ -723,8 +1019,8 @@ mod tests {
 
     fn models_stdout() -> String {
         json!({"models": [
-            {"selector": "prov/a", "name": "Model A", "provider": "prov", "kind": "chat", "thinking": ["low", "high", "max"]},
-            {"selector": "prov/b", "name": "Model B", "provider": "prov", "kind": "chat", "thinking": null},
+            {"selector": "prov/a", "name": "Model A", "provider": "prov", "kind": "chat", "thinking": ["low", "high", "max"], "contextWindow": 32000, "maxTokens": 4096},
+            {"selector": "prov/b", "name": "Model B", "provider": "prov", "kind": "chat", "thinking": null, "contextWindow": 200000, "maxTokens": 8192},
             {"selector": "other/c", "name": "", "provider": "other", "kind": "chat", "thinking": ["low", "medium", "xhigh"]},
             {"selector": "prov/embed", "name": "Embed", "provider": "prov", "kind": "embedding", "thinking": null}
         ]})
@@ -968,7 +1264,14 @@ mod tests {
 
     #[test]
     fn omp_command_enforces_read_only_tools_thinking_and_system_prompt() {
-        let command = omp::build_command("prov/a", "high", "自定义提示词", "11111111-1111-4111-8111-111111111111", "请解释代码");
+        let command = omp::build_command(
+            "prov/a",
+            "high",
+            "自定义提示词",
+            "11111111-1111-4111-8111-111111111111",
+            "请解释代码",
+            Some("C:/plugin/omp-config.yml"),
+        );
         assert_eq!(command.program, "omp");
         let args = &command.args;
         let has = |flag: &str| args.iter().any(|argument| argument == flag);
@@ -980,6 +1283,8 @@ mod tests {
         assert!(has("--no-title"));
         assert!(has("--session-id"));
         assert!(has("--model"));
+        assert!(has("--config"));
+        assert!(args.iter().any(|argument| argument == "C:/plugin/omp-config.yml"));
         assert!(args.iter().any(|argument| argument == "prov/a"));
         let thinking_index = args.iter().position(|argument| argument == "--thinking").unwrap();
         assert_eq!(args[thinking_index + 1], "high");
@@ -991,13 +1296,116 @@ mod tests {
             "no mutating or shell tool may be enabled"
         );
 
-        // 未选择模型 / 思考为空时省略 --model 并默认 high
-        let command = omp::build_command("", "", "", "sid", "q");
+        // 未选择模型 / 思考为空 / 无覆盖配置时省略 --model 与 --config，并默认 high
+        let command = omp::build_command("", "", "", "sid", "q", None);
         assert!(!command.args.iter().any(|argument| argument == "--model"));
+        assert!(!command.args.iter().any(|argument| argument == "--config"));
         let thinking_index = command.args.iter().position(|argument| argument == "--thinking").unwrap();
         assert_eq!(command.args[thinking_index + 1], "high");
         let prompt = command.args.iter().find(|argument| argument.contains(DEFAULT_SYSTEM_PROMPT)).unwrap();
         assert!(prompt.contains("只读"));
+    }
+
+    #[test]
+    fn model_context_window_drives_code_limit_and_compaction_overlay() {
+        let models = omp::parse_models(&models_stdout()).unwrap();
+        assert_eq!(models[0].context_window, 32_000);
+        assert_eq!(models[0].max_tokens, 4_096);
+        assert_eq!(models[1].context_window, 200_000);
+        assert_eq!(models[2].context_window, 0);
+
+        assert_eq!(omp::code_char_limit(0), omp::DEFAULT_CODE_CHARS);
+        assert_eq!(omp::code_char_limit(32_000), 10_666);
+        assert_eq!(omp::code_char_limit(200_000), 60_000);
+        assert_eq!(omp::code_char_limit(64_000), 21_333);
+
+        let overlay = omp::compaction_overlay(32_000);
+        assert!(overlay.contains("compaction:"));
+        assert!(overlay.contains("enabled: true"));
+        assert!(overlay.contains("thresholdPercent: 70"));
+        assert!(overlay.contains("reserveTokens: 4000"));
+        assert!(overlay.contains("summaryMaxTokens: 1333"));
+        assert!(overlay.contains("keepRecentTokens: 3200"));
+        assert!(overlay.contains("autoContinue: true"));
+        assert!(overlay.contains("midTurnEnabled: true"));
+
+        let fallback = omp::compaction_overlay(0);
+        assert!(fallback.contains("reserveTokens: 16000"));
+        assert!(fallback.contains("keepRecentTokens: 12800"));
+    }
+
+    #[test]
+    fn live_selection_updates_preview_and_respects_dismiss() {
+        let host = install_host();
+        install_omp(&host);
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n    let value = 1;\n}\n", &[(1, 4, 1, 18)]);
+
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ready"}));
+        assert!(host.subscriptions().contains(&EventKind::CaretMoved));
+        assert!(host.subscriptions().contains(&EventKind::EditorFocused));
+
+        let selection = last_of_type(&host, "selection");
+        assert_eq!(selection["selection"]["path"], "/project/src/main.rs");
+        assert_eq!(selection["selection"]["startLine"], 2);
+        assert_eq!(selection["selection"]["endLine"], 2);
+        assert_eq!(selection["selection"]["preview"], "let valu");
+        assert_eq!(selection["selection"]["code"], "let value = 1;");
+
+        // 光标收起为选区为空时清空引用
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n    let value = 1;\n}\n", &[(1, 4, 1, 4)]);
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        assert_eq!(last_of_type(&host, "selection")["selection"], Value::Null);
+
+        // 重新选中后点 × 删除引用；同一选区事件不再恢复
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n    let value = 1;\n}\n", &[(1, 4, 1, 18)]);
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        assert_eq!(last_of_type(&host, "selection")["selection"]["preview"], "let valu");
+        send_view_message(&mut plugin, &host, json!({"op": "dismiss-selection"}));
+        assert!(plugin.live_selection.is_none());
+        let selection_messages = view_messages(&host).into_iter().filter(|value| value["type"] == "selection").count();
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        let after = view_messages(&host).into_iter().filter(|value| value["type"] == "selection").count();
+        assert_eq!(after, selection_messages);
+
+        // 换成另一段选区后重新引用
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n    let value = 1;\n}\n", &[(0, 3, 0, 9)]);
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        let selection = last_of_type(&host, "selection");
+        assert_eq!(selection["selection"]["preview"], "main()");
+        assert_eq!(selection["selection"]["startLine"], 1);
+    }
+
+    #[test]
+    fn question_prompt_includes_referenced_selection_code() {
+        let reference = SelectionRef {
+            path: "/project/src/main.rs".into(),
+            language: "rust".into(),
+            start_line: 2,
+            end_line: 3,
+            code: "let value = 1;".into(),
+            preview: "let valu".into(),
+            key: "key".into(),
+            truncated: false,
+        };
+        assert_eq!(question_prompt("这是什么？", None), "这是什么？");
+        let prompt = question_prompt("这是什么？", Some(&reference));
+        assert!(prompt.contains("文件：/project/src/main.rs"));
+        assert!(prompt.contains("行号：2-3"));
+        assert!(prompt.contains("let value = 1;"));
+        assert!(prompt.contains("问题：这是什么？"));
     }
 
     #[test]
@@ -1043,6 +1451,30 @@ mod tests {
         errored.feed(r#"{"type":"turn_end","message":{"stopReason":"error","errorMessage":"quota exceeded"}}"#);
         errored.feed("\n");
         assert_eq!(errored.error.as_deref(), Some("quota exceeded"));
+
+        // 自动压缩事件产生状态提示，压缩后继续输出会清掉中间错误
+        let mut compacting = omp::OmpStream::new();
+        compacting.feed(r#"{"type":"auto_compaction_start","reason":"threshold","action":"compact"}"#);
+        compacting.feed("\n");
+        assert!(compacting.status.take().unwrap().contains("压缩"));
+        compacting.feed(r#"{"type":"auto_compaction_end","aborted":false,"willRetry":true}"#);
+        compacting.feed("\n");
+        assert!(compacting.status.take().unwrap().contains("已压缩"));
+        compacting.feed(r#"{"type":"turn_end","message":{"stopReason":"error","errorMessage":"context overflow"}}"#);
+        compacting.feed("\n");
+        assert_eq!(compacting.error.as_deref(), Some("context overflow"));
+        compacting.feed(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"继续"}}"#);
+        compacting.feed("\n");
+        assert_eq!(compacting.error, None);
+        assert_eq!(compacting.completion.content, "继续");
+
+        // agent_end 之后自动压缩续写会重置结束标记
+        compacting.feed(r#"{"type":"agent_end"}"#);
+        compacting.feed("\n");
+        assert!(compacting.finished);
+        compacting.feed(r#"{"type":"auto_compaction_start","reason":"threshold","action":"compact"}"#);
+        compacting.feed("\n");
+        assert!(!compacting.finished);
     }
 
     #[test]

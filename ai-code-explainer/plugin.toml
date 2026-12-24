@@ -1,7 +1,7 @@
 id = "pieory.ai-code-explainer"
 name = "AI 代码解释"
-version = "0.2.0"
-description = "选中代码后右键通过本机 OMP 只读 Agent 解释，并在右侧工具窗口流式展示，支持追问与历史会话。"
+version = "0.3.0"
+description = "选中代码后右键通过本机 OMP 只读 Agent 解释，并在右侧工具窗口流式展示，支持追问、实时选区引用、上下文压缩与历史会话。"
 authors = ["Pieory"]
 license = "GPL-3.0-only"
 categories = ["ai", "tools"]
@@ -10,13 +10,14 @@ wasm = "dist/plugin.wasm"
 activation = ["on-command:explain", "on-view:explainer"]
 
 [capabilities]
-required = ["editor.read", "project.read", "process:omp"]
+required = ["editor.read", "project.read", "process:omp", "events"]
 optional = ["clipboard"]
 
 [capabilities.reasons]
 "editor.read" = "读取当前编辑器里选中的代码，用于解释。"
 "project.read" = "读取项目根路径，用于按项目隔离历史会话。"
 "process:omp" = "调用本机 omp 只读 Agent（read/grep/glob），模型请求由 omp 使用系统配置发出。"
+"events" = "监听编辑器光标与焦点变化，实时把选中的代码引用到侧边栏输入框。"
 "clipboard" = "点击解释结果里的复制按钮时，把结果写入剪贴板。"
 
 [contributes.settings]

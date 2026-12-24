@@ -18,10 +18,20 @@ pub const READ_ONLY_TOOLS: &str = "read,grep,glob";
 pub const DEFAULT_SYSTEM_PROMPT: &str = "你是一个只读的代码解释助手，读取理解代码后给出专业冷静的解释";
 /// 默认思考强度。
 pub const DEFAULT_THINKING: &str = "high";
-/// 单次 OMP 运行的最长时间。
-const MAX_RUN_DURATION: Duration = Duration::from_secs(180);
+/// 不知道模型上下文窗口时，单次发送的代码字符上限。
+pub const DEFAULT_CODE_CHARS: usize = 20_000;
+/// 按模型上下文窗口换算代码字符上限时保留的最小值。
+const MIN_CODE_CHARS: usize = 8_000;
+/// 按模型上下文窗口换算代码字符上限时保留的最大值。
+const MAX_CODE_CHARS: usize = 60_000;
+/// 不知道模型上下文窗口时，生成压缩配置使用的默认窗口大小。
+const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+/// 单次 OMP 运行的最长时间（包含自动压缩耗时）。
+const MAX_RUN_DURATION: Duration = Duration::from_secs(300);
 /// 轮询子进程输出的间隔，顺便用来续期宿主后台任务。
 const POLL_TIMEOUT_MS: u32 = 200;
+/// agent_end 后等待自动压缩续写或进程退出的宽限时间。
+const FINISH_GRACE: Duration = Duration::from_secs(5);
 /// OMP 支持的思考强度取值。
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 
@@ -52,6 +62,12 @@ pub struct ModelOption {
     /// 该模型支持的思考强度；空表示不支持思考选择。
     #[serde(default)]
     pub thinking: Vec<String>,
+    /// 模型上下文窗口（token）；0 表示 OMP 未提供。
+    #[serde(default)]
+    pub context_window: u64,
+    /// 模型单次输出上限（token）；0 表示 OMP 未提供。
+    #[serde(default)]
+    pub max_tokens: u64,
 }
 
 /// `omp models --json` 与默认模型配置组成的模型目录。
@@ -68,6 +84,8 @@ pub struct Selection {
     pub model: String,
     pub thinking: String,
     pub thinking_options: Vec<String>,
+    /// 实际选中模型的上下文窗口（token）；0 表示未知。
+    pub context_window: u64,
 }
 
 /// 1.1 调用 `omp` 获取模型目录与默认模型。
@@ -120,6 +138,7 @@ pub fn parse_models(stdout: &str) -> Result<Vec<ModelOption>, String> {
         models: Vec<RawModel>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct RawModel {
         selector: String,
         #[serde(default)]
@@ -129,6 +148,10 @@ pub fn parse_models(stdout: &str) -> Result<Vec<ModelOption>, String> {
         kind: Option<String>,
         #[serde(default)]
         thinking: Option<Vec<String>>,
+        #[serde(default)]
+        context_window: Option<u64>,
+        #[serde(default)]
+        max_tokens: Option<u64>,
     }
 
     let response: RawResponse =
@@ -149,7 +172,14 @@ pub fn parse_models(stdout: &str) -> Result<Vec<ModelOption>, String> {
                 .into_iter()
                 .filter(|level| THINKING_LEVELS.contains(&level.as_str()))
                 .collect();
-            ModelOption { selector: model.selector, name, provider: model.provider, thinking }
+            ModelOption {
+                selector: model.selector,
+                name,
+                provider: model.provider,
+                thinking,
+                context_window: model.context_window.unwrap_or(0),
+                max_tokens: model.max_tokens.unwrap_or(0),
+            }
         })
         .collect())
 }
@@ -186,6 +216,8 @@ pub fn resolve_selection(catalog: &Catalog, preferred_model: &str, preferred_thi
     };
     let thinking_options =
         catalog.models.iter().find(|option| option.selector == model).map(|option| option.thinking.clone()).unwrap_or_default();
+    let context_window =
+        catalog.models.iter().find(|option| option.selector == model).map(|option| option.context_window).unwrap_or(0);
     let wanted = if !preferred_thinking.is_empty() { preferred_thinking } else { &catalog.default_thinking };
     // 模型不能选思考时默认 high；能选但当前值无效时也尽量回到 high
     let thinking = if thinking_options.iter().any(|level| level == wanted) {
@@ -197,16 +229,47 @@ pub fn resolve_selection(catalog: &Catalog, preferred_model: &str, preferred_thi
     } else {
         DEFAULT_THINKING.to_owned()
     };
-    Selection { model, thinking, thinking_options }
+    Selection { model, thinking, thinking_options, context_window }
 }
 
-/// 4.1 构造 OMP 命令：只读工具 + 系统提示词 + 模型/思考 + JSON 事件流。
+/// 3.2 按模型上下文窗口估算单次发送的代码字符上限：窗口的三分之一，限制在 8k–60k。
+pub fn code_char_limit(context_window: u64) -> usize {
+    if context_window == 0 {
+        return DEFAULT_CODE_CHARS;
+    }
+    ((context_window / 3) as usize).clamp(MIN_CODE_CHARS, MAX_CODE_CHARS)
+}
+
+/// 3.3 生成 OMP 覆盖配置：为长对话和小上下文模型开启自动压缩，并预留输出与摘要 token。
+pub fn compaction_overlay(context_window: u64) -> String {
+    let window = if context_window == 0 { DEFAULT_CONTEXT_WINDOW } else { context_window };
+    let reserve_tokens = (window / 8).clamp(2_048, 16_384);
+    let summary_tokens = (window / 24).clamp(512, 4_096);
+    let keep_recent_tokens = (window / 10).clamp(1_500, 16_000);
+    format!(
+        "# 由 AI 代码解释插件生成：开启上下文压缩，避免长对话或小窗口模型请求失败。
+compaction:
+  enabled: true
+  thresholdPercent: 70
+  reserveTokens: {reserve_tokens}
+  summaryMaxTokens: {summary_tokens}
+  keepRecentTokens: {keep_recent_tokens}
+  autoContinue: true
+  midTurnEnabled: true
+  supersedeReads: true
+  dropUseless: true
+"
+    )
+}
+
+/// 4.1 构造 OMP 命令：只读工具 + 系统提示词 + 模型/思考 + JSON 事件流 + 压缩配置。
 pub fn build_command(
     model: &str,
     thinking: &str,
     system_prompt: &str,
     session_id: &str,
     prompt: &str,
+    overlay_path: Option<&str>,
 ) -> Command {
     let thinking = if thinking.trim().is_empty() { DEFAULT_THINKING } else { thinking.trim() };
     let mut command = Command::new(OMP_PROGRAM)
@@ -227,6 +290,9 @@ pub fn build_command(
         .arg(session_id)
         .arg("--append-system-prompt")
         .arg(&append_system_prompt(system_prompt));
+    if let Some(path) = overlay_path.map(str::trim).filter(|path| !path.is_empty()) {
+        command = command.arg("--config").arg(path);
+    }
     if !model.trim().is_empty() {
         command = command.arg("--model").arg(model.trim());
     }
@@ -257,9 +323,10 @@ pub fn run_chat(
     system_prompt: &str,
     session_id: &str,
     prompt: &str,
-    mut on_delta: impl FnMut(&str, &str) -> bool,
+    overlay_path: Option<&str>,
+    mut on_delta: impl FnMut(&str, &str, Option<&str>) -> bool,
 ) -> Result<Completion, AgentError> {
-    let command = build_command(model, thinking, system_prompt, session_id, prompt);
+    let command = build_command(model, thinking, system_prompt, session_id, prompt, overlay_path);
     let child = host::start(&command, Some(project)).map_err(map_start_error)?;
     // omp 在 stdin 是管道时会等待 EOF 才处理 -p；立即关闭 stdin，避免一直卡在生成中
     let _ = child.close_stdin();
@@ -267,6 +334,7 @@ pub fn run_chat(
     let mut stream = OmpStream::new();
     let mut stderr = String::new();
     let mut exit_status: Option<i32> = None;
+    let mut finished_at: Option<Instant> = None;
 
     // 5.1 轮询子进程输出，直到 agent_end 或进程退出
     loop {
@@ -287,12 +355,13 @@ pub fn run_chat(
 
         // 5.2 解析本批 stdout 事件并推给页面
         let (content_delta, reasoning_delta) = stream.feed(&chunk.stdout);
-        if !content_delta.is_empty() || !reasoning_delta.is_empty() {
-            if !on_delta(&content_delta, &reasoning_delta) {
+        let notice = stream.status.take();
+        if !content_delta.is_empty() || !reasoning_delta.is_empty() || notice.is_some() {
+            if !on_delta(&content_delta, &reasoning_delta, notice.as_deref()) {
                 let _ = child.kill();
                 return Err(AgentError::Cancelled);
             }
-        } else if !on_delta("", "") {
+        } else if !on_delta("", "", None) {
             let _ = child.kill();
             return Err(AgentError::Cancelled);
         }
@@ -301,16 +370,23 @@ pub fn run_chat(
         if let Some(status) = chunk.status {
             exit_status = Some(status);
             let (tail_content, tail_reasoning) = stream.finish();
-            if !tail_content.is_empty() || !tail_reasoning.is_empty() {
-                if !on_delta(&tail_content, &tail_reasoning) {
+            let tail_notice = stream.status.take();
+            if !tail_content.is_empty() || !tail_reasoning.is_empty() || tail_notice.is_some() {
+                if !on_delta(&tail_content, &tail_reasoning, tail_notice.as_deref()) {
                     return Err(AgentError::Cancelled);
                 }
             }
             break;
         }
+        // 自动压缩续写可能在 agent_end 后稍晚开始，给一个短宽限期再结束进程
         if stream.finished {
-            let _ = child.kill();
-            break;
+            let since = *finished_at.get_or_insert_with(Instant::now);
+            if since.elapsed() > FINISH_GRACE {
+                let _ = child.kill();
+                break;
+            }
+        } else {
+            finished_at = None;
         }
     }
 
@@ -378,6 +454,8 @@ pub struct OmpStream {
     pending: String,
     pub completion: Completion,
     pub error: Option<String>,
+    /// 自动压缩上下文时给页面的状态提示，读取后清空。
+    pub status: Option<String>,
     pub finished: bool,
 }
 
@@ -416,7 +494,15 @@ impl OmpStream {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            event_type,
+            "agent_start" | "turn_start" | "message_start" | "message_update" | "tool_execution_start"
+                | "auto_compaction_start" | "auto_compaction_end"
+        ) {
+            self.finished = false;
+        }
+        match event_type {
             "message_update" => {
                 let Some(event) = value.get("assistantMessageEvent") else {
                     return;
@@ -425,15 +511,29 @@ impl OmpStream {
                 let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "text_delta" => {
+                        // 上下文溢出压缩成功后继续输出，清掉中间错误
+                        self.error = None;
                         content.push_str(delta);
                         self.completion.content.push_str(delta);
                     }
                     "thinking_delta" => {
+                        self.error = None;
                         reasoning.push_str(delta);
                         self.completion.reasoning.push_str(delta);
                     }
                     _ => {}
                 }
+            }
+            "auto_compaction_start" => {
+                self.status = Some("上下文接近上限，正在自动压缩历史…".to_owned());
+            }
+            "auto_compaction_end" => {
+                let aborted = value.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                self.status = Some(if aborted {
+                    "上下文压缩已中止，继续当前请求…".to_owned()
+                } else {
+                    "上下文已压缩，继续回答…".to_owned()
+                });
             }
             "turn_end" => {
                 let Some(message) = value.get("message") else {

@@ -51,6 +51,8 @@
   .icon-btn:hover { background: var(--surface-hover); color: var(--fg); }
   .icon-btn.active { background: var(--surface-elevated); color: var(--accent); border-color: var(--border); }
   .icon-btn svg { width: 16px; height: 16px; display: block; }
+  .icon-btn.sm { width: 22px; height: 22px; }
+  .icon-btn.sm svg { width: 14px; height: 14px; }
   .btn {
     border: 1px solid var(--openidea-border-button, var(--border));
     background: var(--openidea-bg-button, transparent);
@@ -101,6 +103,7 @@
     border: 1px solid var(--border); color: var(--fg-muted); font-family: var(--mono); font-size: 16px;
     opacity: 0.7;
   }
+  .empty-icon svg { width: 22px; height: 22px; display: block; }
 
   .history-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .history-head {
@@ -215,10 +218,11 @@
 
   .composer {
     flex: none; border-top: 1px solid var(--border); padding: 8px;
-    display: flex; gap: 6px; align-items: flex-end; background: var(--surface);
+    display: flex; flex-direction: column; gap: 6px; align-items: stretch; background: var(--surface);
   }
+  .composer-row { display: flex; gap: 6px; align-items: flex-end; }
   .composer textarea {
-    flex: 1; resize: none; min-height: 34px; max-height: 140px; padding: 6px 8px;
+    flex: 1; min-width: 0; resize: none; min-height: 34px; max-height: 140px; padding: 6px 8px;
     font: inherit; line-height: 1.45; color: var(--fg);
     background: var(--surface-input);
     border: 1px solid var(--openidea-border-button, var(--border));
@@ -226,6 +230,31 @@
   }
   .composer textarea:focus { border-color: var(--openidea-focus-ring, var(--accent)); }
   .composer textarea:disabled { opacity: 0.6; }
+  .send-btn {
+    flex: none; width: 32px; height: 34px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .send-btn svg { width: 16px; height: 16px; display: block; }
+  .reference-bar {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    padding: 3px 6px; border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--surface-elevated); font-size: 12px;
+  }
+  .ref-remove {
+    flex: none; width: 18px; height: 18px; padding: 0; display: inline-flex;
+    align-items: center; justify-content: center; border: none; border-radius: 4px;
+    background: transparent; color: var(--fg-muted);
+  }
+  .ref-remove:hover { background: var(--surface-hover); color: var(--danger); }
+  .ref-remove svg { width: 12px; height: 12px; display: block; }
+  .ref-location {
+    flex: none; max-width: 55%; font-family: var(--mono); font-size: 11px; color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ref-preview {
+    flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px; color: var(--fg-muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
 
   .toast {
     position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%);
@@ -248,8 +277,18 @@
     </button>
     <div class="topbar-title">AI 代码解释</div>
     <div class="topbar-actions">
-      <button id="btn-retry" class="btn" type="button" disabled title="重新解释">重新解释</button>
-      <button id="btn-clear" class="btn" type="button" disabled title="清空">清空</button>
+      <!-- Icons: Lucide rotate-ccw / trash / circle-question-mark, via Iconify (https://icon-sets.iconify.design/) -->
+      <button id="btn-retry" class="icon-btn" type="button" disabled title="重新解释" aria-label="重新解释">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 9-9a9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+          <path d="M3 3v5h5"/>
+        </svg>
+      </button>
+      <button id="btn-clear" class="icon-btn" type="button" disabled title="清空" aria-label="清空">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 11v6m4-6v6m5-11v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+        </svg>
+      </button>
       <button id="btn-help" class="icon-btn" type="button" title="帮助" aria-label="帮助">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="10"/>
@@ -268,14 +307,21 @@
 
   <div id="help-popover" class="popover hidden" role="tooltip">
     <p>在编辑器中选中代码，右键选择「用 AI 解释代码」，或按 Ctrl+Alt+E；未选中时解释光标所在行。</p>
+    <p>侧边栏打开后，在编辑器中选中代码会实时引用到输入框，点击引用前的 × 可取消引用；追问会带上引用的代码。</p>
     <p>解释会流式显示在这里，可在底部继续追问；Enter 发送，Shift+Enter 换行。</p>
+    <p>代码按模型上下文窗口自动限制长度，长对话接近上限时会自动压缩上下文。</p>
     <p>模型和思考强度来自本机 OMP；点击左上角历史图标可打开当前项目的历史会话。</p>
     <p>会话只读，不会修改项目文件。</p>
   </div>
 
   <main id="content">
     <section id="empty" class="empty">
-      <div class="empty-icon">&lt;/&gt;</div>
+      <!-- Icon: Lucide code-xml, via Iconify -->
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m18 16l4-4l-4-4M6 8l-4 4l4 4m8.5-12l-5 16"/>
+        </svg>
+      </div>
     </section>
 
     <section id="thread" class="hidden">
@@ -283,7 +329,11 @@
         <div class="context-head">
           <span id="ctx-path" class="ctx-path"></span>
           <span id="ctx-meta" class="ctx-meta"></span>
-          <button id="btn-code" class="link-btn" type="button">查看代码</button>
+          <button id="btn-code" class="icon-btn sm" type="button" title="查看代码" aria-label="查看代码">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m18 16l4-4l-4-4M6 8l-4 4l4 4m8.5-12l-5 16"/>
+            </svg>
+          </button>
         </div>
         <pre id="ctx-code" class="ctx-code hidden"></pre>
       </div>
@@ -299,14 +349,35 @@
   <section id="history-panel" class="history-panel hidden">
     <div class="history-head">
       <span>历史会话</span>
-      <button id="btn-history-close" class="link-btn" type="button">关闭</button>
+      <button id="btn-history-close" class="icon-btn sm" type="button" title="关闭历史会话" aria-label="关闭历史会话">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
     </div>
     <div id="history-list" class="history-list"></div>
   </section>
 
   <footer class="composer">
-    <textarea id="question" rows="2" disabled placeholder="输入问题…"></textarea>
-    <button id="btn-send" class="btn btn-primary" type="button" disabled>发送</button>
+    <div id="reference-bar" class="reference-bar hidden">
+      <!-- Icon: Lucide x, via Iconify -->
+      <button id="btn-reference-remove" class="ref-remove" type="button" title="删除引用" aria-label="删除引用">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
+      <span id="reference-location" class="ref-location"></span>
+      <span id="reference-preview" class="ref-preview"></span>
+    </div>
+    <div class="composer-row">
+      <textarea id="question" rows="2" disabled placeholder="输入问题…"></textarea>
+      <!-- Icon: Lucide send, via Iconify -->
+      <button id="btn-send" class="btn btn-primary send-btn" type="button" title="发送" aria-label="发送" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.03 15.76a3 3 0 0 0-1.8-1.8l-5.71-2.08a1 1 0 0 1 .1-1.8l17-7a1 1 0 0 1 1.3 1.3l-7 17a1 1 0 0 1-1.86-.04zM20.7 3.3L9.34 14.66"/>
+        </svg>
+      </button>
+    </div>
   </footer>
 </div>
 <div id="toast" class="toast hidden"></div>
@@ -335,8 +406,16 @@
   const historyList = $('history-list');
   const helpBtn = $('btn-help');
   const helpPopover = $('help-popover');
+  const referenceBar = $('reference-bar');
+  const referenceLocation = $('reference-location');
+  const referencePreview = $('reference-preview');
+
+  // Icons: Lucide copy / check, via Iconify (https://icon-sets.iconify.design/)
+  const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+  const ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>';
 
   let models = [];
+  let reference = null;
   let prefs = { model: '', thinking: 'high', thinkingOptions: [], defaultModel: '' };
   let historyItems = [];
   let historyOpen = false;
@@ -420,6 +499,25 @@
     return String(text).replace(/[&<>"']/g, (ch) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     })[ch]);
+  }
+
+  /* ---------------------------------------------------------------- Reference */
+
+  function renderReference() {
+    if (!reference) {
+      referenceBar.classList.add('hidden');
+      referenceLocation.textContent = '';
+      referencePreview.textContent = '';
+      referenceBar.removeAttribute('title');
+      return;
+    }
+    const line = reference.startLine === reference.endLine
+      ? ':' + reference.startLine
+      : ':' + reference.startLine + '-' + reference.endLine;
+    referenceLocation.textContent = baseName(reference.path) + line;
+    referencePreview.textContent = reference.preview || '';
+    referenceBar.title = (reference.path || '') + line + '\n' + (reference.code || '');
+    referenceBar.classList.remove('hidden');
   }
 
   /* ---------------------------------------------------------------- History */
@@ -649,13 +747,17 @@
     head.appendChild(label);
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.className = 'link-btn';
-    copyBtn.textContent = '复制';
+    copyBtn.className = 'icon-btn sm';
+    copyBtn.title = '复制';
+    copyBtn.setAttribute('aria-label', '复制');
+    copyBtn.innerHTML = ICON_COPY;
     copyBtn.addEventListener('click', () => {
       const target = thread && thread.turns && thread.turns[index];
       if (target && target.answer) {
         post({ op: 'copy', text: target.answer });
         showToast('已复制');
+        copyBtn.innerHTML = ICON_CHECK;
+        setTimeout(() => { copyBtn.innerHTML = ICON_COPY; }, 1400);
       }
     });
     head.appendChild(copyBtn);
@@ -770,7 +872,9 @@
       .filter(Boolean).join(' · ');
     codeEl.textContent = thread.code || '';
     codeEl.classList.toggle('hidden', !codeVisible);
-    codeBtn.textContent = codeVisible ? '收起代码' : '查看代码';
+    codeBtn.classList.toggle('active', codeVisible);
+    codeBtn.title = codeVisible ? '收起代码' : '查看代码';
+    codeBtn.setAttribute('aria-label', codeBtn.title);
 
     if (thread.status === 'error' || thread.status === 'cancelled') {
       errorTextEl.textContent = thread.error || (thread.status === 'cancelled' ? '已取消本次解释。' : '解释失败');
@@ -889,6 +993,9 @@
     } else if (message.type === 'history') {
       historyItems = Array.isArray(message.items) ? message.items : [];
       renderHistory();
+    } else if (message.type === 'selection') {
+      reference = message.selection || null;
+      renderReference();
     } else if (message.type === 'toast') {
       showToast(message.message || '');
     }
@@ -919,7 +1026,16 @@
   codeBtn.addEventListener('click', () => {
     codeVisible = !codeVisible;
     codeEl.classList.toggle('hidden', !codeVisible);
-    codeBtn.textContent = codeVisible ? '收起代码' : '查看代码';
+    codeBtn.classList.toggle('active', codeVisible);
+    codeBtn.title = codeVisible ? '收起代码' : '查看代码';
+    codeBtn.setAttribute('aria-label', codeBtn.title);
+  });
+
+  $('btn-reference-remove').addEventListener('click', () => {
+    const key = reference ? reference.key : '';
+    reference = null;
+    renderReference();
+    post({ op: 'dismiss-selection', key });
   });
 
   historyBtn.addEventListener('click', () => {
