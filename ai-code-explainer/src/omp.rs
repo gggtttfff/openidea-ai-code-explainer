@@ -134,15 +134,15 @@ pub fn describe_omp_error(error: &Error) -> String {
     match error {
         Error::Denied(capability) if capability.starts_with("process:omp:") => format!(
             "{UNAVAILABLE_PREFIX}已批准的 omp 可执行文件不可用：{capability}。\
-             请到 设置 › 插件 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。"
+             请到 设置 › 插件 › 已安装 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。"
         ),
         Error::Denied(capability) => format!(
             "{UNAVAILABLE_PREFIX}调用本机 omp 需要 process:omp 权限（当前未授予：{capability}）。\
-             请到 设置 › 插件 › AI 代码解释 › 权限 中允许 process:omp，并为它选择 omp 可执行文件。"
+             请到 设置 › 插件 › 已安装 › AI 代码解释 › 权限 中允许 process:omp，并为它选择 omp 可执行文件。"
         ),
         Error::NotFound(message) => format!(
             "{UNAVAILABLE_PREFIX}找不到 omp 可执行文件（{message}）。\
-             请确认 omp 已安装并在 PATH 中，或在 设置 › 插件 › AI 代码解释 › 权限 里为 process:omp 选择 omp 可执行文件。"
+             请确认 omp 已安装并在 PATH 中，或在 设置 › 插件 › 已安装 › AI 代码解释 › 权限 里为 process:omp 选择 omp 可执行文件。"
         ),
         Error::Cancelled => "调用 omp 已取消。".to_owned(),
         Error::Stale => "调用 omp 失败：状态已过期，请重试。".to_owned(),
@@ -160,7 +160,7 @@ fn describe_process_failure(message: &str) -> String {
     {
         return format!(
             "{UNAVAILABLE_PREFIX}process:omp 权限已勾选，但没有绑定可用的 omp 可执行文件。\
-             请到 设置 › 插件 › AI 代码解释 › 权限 里清除 process:omp 后重新勾选以自动查找 PATH 中的 omp，\
+             请到 设置 › 插件 › 已安装 › AI 代码解释 › 权限 里清除 process:omp 后重新勾选以自动查找 PATH 中的 omp，\
              或手动选择 omp 的完整可执行文件路径。（原始错误：{message}）"
         );
     }
@@ -171,7 +171,7 @@ fn describe_process_failure(message: &str) -> String {
     {
         return format!(
             "{UNAVAILABLE_PREFIX}已批准的 omp 可执行文件缺失或被修改。\
-             请到 设置 › 插件 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。（原始错误：{message}）"
+             请到 设置 › 插件 › 已安装 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。（原始错误：{message}）"
         );
     }
     // 1.3 项目未受信任
@@ -181,7 +181,11 @@ fn describe_process_failure(message: &str) -> String {
              请先信任该项目后重试。（原始错误：{message}）"
         );
     }
-    format!("启动 omp 失败：{message}")
+    // 1.4 可执行文件启动失败（选错文件、无执行权限、架构不匹配等）
+    format!(
+        "{UNAVAILABLE_PREFIX}无法启动 omp 可执行文件：{message}。\
+         请到 设置 › 插件 › 已安装 › AI 代码解释 › 权限 里重新选择正确的 omp 可执行文件（或点“重置可执行文件”）。"
+    )
 }
 
 /// 2.1 解析 `omp models --json` 输出。

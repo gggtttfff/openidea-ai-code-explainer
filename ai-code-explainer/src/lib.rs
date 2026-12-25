@@ -312,18 +312,10 @@ impl Views for Explainer {
                 }
             }
             "open-settings" => {
-                // 1.1 OMP 权限或可执行文件不可用时直达插件详情页的权限区（设置 › 插件 › 已安装 › AI 代码解释），
-                //     其它错误才打开插件自己的设置页
-                let error = self
-                    .catalog_error
-                    .as_deref()
-                    .or_else(|| self.thread.as_ref().and_then(|thread| thread.error.as_deref()));
-                let opened = if error.is_some_and(omp::is_unavailable) {
-                    host::open_permissions()
-                } else {
-                    host::open_settings(None)
-                };
-                if opened.is_err() {
+                // 1.1 所有「打开设置」入口都对应 OMP 权限/可执行文件问题：
+                //     直接定位到设置 › 插件 › 已安装 › AI 代码解释 的权限区
+                if let Err(error) = host::open_permissions() {
+                    host::log(LogLevel::Warn, &format!("AI 代码解释：打开插件权限页失败：{error}"));
                     host::notify(
                         NotificationLevel::Info,
                         "AI 代码解释",
@@ -1542,24 +1534,21 @@ mod tests {
     }
 
     #[test]
-    fn open_settings_from_thread_error_reaches_permissions_only_for_omp_unavailable() {
+    fn open_settings_always_reaches_plugin_permissions() {
         let host = install_host();
         host.open_editor("/project/app.py", "python", "a = 1\n", &[(0, 0, 0, 5)]);
         let mut plugin = Explainer::default();
         plugin.run_command("explain", &host.invocation(), None).unwrap();
 
-        // OMP 不可用（权限/可执行文件为空）→ 插件权限页
+        // 所有“打开设置”入口都定位到 设置 › 插件 › 已安装 › AI 代码解释 的权限区
         plugin.set_thread_error("OMP 不可用：process:omp 权限已勾选，但没有绑定可用的 omp 可执行文件。");
         send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
         assert_eq!(host.opened_permissions(), 1);
-        assert!(host.opened_settings().is_empty());
 
-        // 普通模型错误 → 仍打开插件自己的设置页
-        plugin.catalog_error = None;
         plugin.set_thread_error("模型没有返回内容，请重试或更换模型。");
         send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
-        assert_eq!(host.opened_permissions(), 1);
-        assert_eq!(host.opened_settings(), vec![None::<String>]);
+        assert_eq!(host.opened_permissions(), 2);
+        assert!(host.opened_settings().is_empty());
     }
 
     #[test]
@@ -1579,10 +1568,12 @@ mod tests {
         let no_program = omp::describe_omp_error(&Error::Failed("process:omp: no program was confirmed for omp".into()));
         assert!(no_program.contains("没有绑定可用的 omp 可执行文件"), "{no_program}");
 
-        // 普通失败不算不可用，保留原始原因
-        let other = omp::describe_omp_error(&Error::Failed("ompp: 程序错误".into()));
-        assert!(!omp::is_unavailable(&other), "{other}");
-        assert!(other.contains("启动 omp 失败"), "{other}");
+        // 选错可执行文件导致启动失败（如 fib.py）同样归为不可用，引导回权限区重选
+        let spawn_failed =
+            omp::describe_omp_error(&Error::Failed("B:/Program/ohmypi/fib.py: 拒绝访问。 (os error 5)".into()));
+        assert!(omp::is_unavailable(&spawn_failed), "{spawn_failed}");
+        assert!(spawn_failed.contains("无法启动 omp 可执行文件"), "{spawn_failed}");
+        assert!(spawn_failed.contains("已安装 › AI 代码解释 › 权限"), "{spawn_failed}");
     }
 
     #[test]
