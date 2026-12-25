@@ -149,6 +149,8 @@ pub struct Explainer {
     next_id: u64,
     thread: Option<Thread>,
     catalog: Option<omp::Catalog>,
+    /// 最近一次读取 OMP 模型目录失败的原因，用于页面持久展示。
+    catalog_error: Option<String>,
     /// 已订阅编辑器事件。
     subscribed: bool,
     /// 当前输入框引用的选区。
@@ -213,14 +215,17 @@ impl Views for Explainer {
         match operation {
             "ready" => {
                 self.subscribe_editor_events();
+                // 1.1 先推快照与历史，页面先可用，避免读取 OMP 模型目录慢或失败时界面空白
+                self.post_snapshot();
+                self.post_history(ctx);
+                // 1.2 再读取模型目录；失败用持久错误条展示，不依赖会自动消失的轻提示
                 if let Err(message) = self.ensure_catalog(ctx) {
-                    self.post_toast(format!("读取 OMP 模型列表失败：{message}"));
+                    host::log(LogLevel::Warn, &format!("AI 代码解释：读取 OMP 模型列表失败：{message}"));
                 }
                 self.post_models();
                 self.post_preferences();
-                self.post_snapshot();
-                self.post_history(ctx);
-                // 页面重新加载后强制重推一次当前选区
+                self.post_catalog_error();
+                // 1.3 页面重新加载后强制重推一次当前选区
                 self.last_selection_signature = None;
                 self.web_selection_shown = false;
                 self.refresh_live_selection(ctx);
@@ -262,8 +267,23 @@ impl Views for Explainer {
                 }
             }
             "open-settings" => {
-                if host::open_settings(None).is_err() {
-                    host::notify(NotificationLevel::Info, "AI 代码解释", "请到 设置 › 插件 › AI 代码解释 调整系统提示词");
+                // 1.1 OMP 权限或可执行文件不可用时直达插件详情页的权限区（设置 › 插件 › 已安装 › AI 代码解释），
+                //     其它错误才打开插件自己的设置页
+                let error = self
+                    .catalog_error
+                    .as_deref()
+                    .or_else(|| self.thread.as_ref().and_then(|thread| thread.error.as_deref()));
+                let opened = if error.is_some_and(omp::is_unavailable) {
+                    host::open_permissions()
+                } else {
+                    host::open_settings(None)
+                };
+                if opened.is_err() {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "AI 代码解释",
+                        "请到 设置 › 插件 › 已安装 › AI 代码解释 的权限里调整 process:omp 可执行文件",
+                    );
                 }
             }
             "clear" => {
@@ -470,8 +490,10 @@ impl Explainer {
         if let Err(message) = self.ensure_catalog(ctx) {
             self.post_toast(format!("读取 OMP 模型列表失败：{message}"));
             self.post_preferences();
+            self.post_catalog_error();
             return;
         }
+        self.post_catalog_error();
         let catalog = self.catalog.clone().unwrap_or_default();
         let model = model.trim();
         if !model.is_empty() && !catalog.models.iter().any(|option| option.selector == model) {
@@ -632,10 +654,18 @@ impl Explainer {
             return Ok(());
         };
 
-        // 3.2 解析模型与思考强度；模型列表失败时仍让 OMP 使用自己的默认模型
+        // 3.2 解析模型与思考强度；授权或可执行文件不可用时立即报错，避免启动进程时页面无反馈
         if let Err(message) = self.ensure_catalog(ctx) {
             host::log(LogLevel::Warn, &format!("AI 代码解释：读取模型列表失败：{message}"));
+            if omp::is_unavailable(&message) {
+                self.finish_failure(thread_id, ThreadStatus::Error, &message, Partial::default(), Vec::new());
+                self.post_catalog_error();
+                self.post_history(ctx);
+                self.post_snapshot();
+                return Ok(());
+            }
         }
+        self.post_catalog_error();
         let preferences = prefs::load();
         let catalog = self.catalog.clone().unwrap_or_default();
         let selection = omp::resolve_selection(&catalog, &preferences.model, &preferences.thinking);
@@ -758,10 +788,16 @@ impl Explainer {
             }
             Err(AgentError::Failed(message)) => {
                 host::log(LogLevel::Warn, &format!("AI 代码解释：OMP 请求失败：{message}"));
+                // 1.1 授权或可执行文件在会话中途失效（如清空可执行文件）：丢弃过期模型缓存，同步持久告警
+                if omp::is_unavailable(&message) {
+                    self.catalog = None;
+                    self.catalog_error = Some(message.clone());
+                }
                 let partial = Partial::new(&content, &reasoning);
                 self.finish_failure(thread_id, ThreadStatus::Error, &message, partial, tool_usages);
             }
         }
+        self.post_catalog_error();
         self.post_history(ctx);
         self.post_snapshot();
         Ok(())
@@ -843,6 +879,7 @@ impl Explainer {
     /// 4.1 加载并缓存 OMP 模型目录
     fn ensure_catalog(&mut self, ctx: &Invocation) -> Result<(), String> {
         if self.catalog.is_some() {
+            self.catalog_error = None;
             return Ok(());
         }
         let Some(project) = ctx.project() else {
@@ -854,13 +891,21 @@ impl Explainer {
         match result {
             Ok(catalog) => {
                 self.catalog = Some(catalog);
+                self.catalog_error = None;
                 Ok(())
             }
             Err(message) => {
                 host::log(LogLevel::Warn, &format!("AI 代码解释：{message}"));
+                self.catalog_error = Some(message.clone());
                 Err(message)
             }
         }
+    }
+
+    /// 4.6.1 把模型目录读取失败（如 process:omp 可执行文件为空）的持久错误推给页面
+    fn post_catalog_error(&self) {
+        let message = serde_json::json!({ "type": "catalogError", "message": self.catalog_error });
+        let _ = host::post_view_message(VIEW_ID, &message.to_string());
     }
 
     /// 4.2 推送完整模型列表给下拉框
@@ -1346,6 +1391,73 @@ mod tests {
         assert_eq!(snapshot["thread"]["status"], "error");
         let error = snapshot["thread"]["error"].as_str().unwrap();
         assert!(error.contains("process:omp"), "error should name the missing grant: {error}");
+        assert!(omp::is_unavailable(error), "missing grant should be reported as unavailable: {error}");
+        assert_eq!(last_of_type(&host, "catalogError")["message"].as_str().unwrap(), error);
+        assert!(host.process_runs().is_empty(), "no process should be started without the grant");
+    }
+
+    #[test]
+    fn ready_pushes_snapshot_and_persistent_error_without_process_permission() {
+        let host = MockHost::install().with_capabilities(&["editor.read", "project.read"]);
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ready"}));
+
+        // 先推快照，页面可立即使用；模型目录失败用持久错误条展示
+        assert_eq!(last_snapshot(&host)["thread"], Value::Null);
+        let alert = last_of_type(&host, "catalogError");
+        let message = alert["message"].as_str().unwrap_or("");
+        assert!(message.contains("process:omp"), "catalog error should name the grant: {message}");
+        assert!(omp::is_unavailable(message));
+        assert_eq!(last_of_type(&host, "models")["models"], json!([]));
+
+        // 告警条的“打开设置”直达权限页
+        send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
+        assert_eq!(host.opened_permissions(), 1);
+        assert!(host.opened_settings().is_empty());
+    }
+
+    #[test]
+    fn open_settings_from_thread_error_reaches_permissions_only_for_omp_unavailable() {
+        let host = install_host();
+        host.open_editor("/project/app.py", "python", "a = 1\n", &[(0, 0, 0, 5)]);
+        let mut plugin = Explainer::default();
+        plugin.run_command("explain", &host.invocation(), None).unwrap();
+
+        // OMP 不可用（权限/可执行文件为空）→ 插件权限页
+        plugin.set_thread_error("OMP 不可用：process:omp 权限已勾选，但没有绑定可用的 omp 可执行文件。");
+        send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
+        assert_eq!(host.opened_permissions(), 1);
+        assert!(host.opened_settings().is_empty());
+
+        // 普通模型错误 → 仍打开插件自己的设置页
+        plugin.catalog_error = None;
+        plugin.set_thread_error("模型没有返回内容，请重试或更换模型。");
+        send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
+        assert_eq!(host.opened_permissions(), 1);
+        assert_eq!(host.opened_settings(), vec![None::<String>]);
+    }
+
+    #[test]
+    fn granted_process_without_program_reports_missing_executable() {
+        // 宿主在“权限已勾选、可执行文件为空”时返回的原始错误
+        let error = Error::Failed(
+            "process:omp: `omp` was not found on PATH when this permission was allowed. \
+             Restarting doesn't approve a program installed later: once `omp` is on PATH, \
+             clear process:omp in Settings › Plugins and select it again"
+                .into(),
+        );
+        let message = omp::describe_omp_error(&error);
+        assert!(omp::is_unavailable(&message), "{message}");
+        assert!(message.contains("没有绑定可用的 omp 可执行文件"), "{message}");
+        assert!(message.contains("可执行文件"), "{message}");
+
+        let no_program = omp::describe_omp_error(&Error::Failed("process:omp: no program was confirmed for omp".into()));
+        assert!(no_program.contains("没有绑定可用的 omp 可执行文件"), "{no_program}");
+
+        // 普通失败不算不可用，保留原始原因
+        let other = omp::describe_omp_error(&Error::Failed("ompp: 程序错误".into()));
+        assert!(!omp::is_unavailable(&other), "{other}");
+        assert!(other.contains("启动 omp 失败"), "{other}");
     }
 
     #[test]

@@ -1,11 +1,11 @@
 # ai-code-explainer（AI 代码解释）
 
-OpenIDEA 插件：选中代码后右键「用 AI 解释代码」，或直接打开右侧「AI 代码解释」侧边栏，向本机 omp 只读 Agent 提问并流式展示解释。支持追问、按项目隔离的历史会话、实时选区引用、上下文压缩与工具使用展示。
+OpenIDEA 插件：选中代码后右键「用 AI 解释代码」，或直接打开右侧「AI 代码解释」侧边栏，向本机 omp 只读 Agent 提问并流式展示解释。支持追问、按项目隔离的历史会话、实时选区引用、上下文压缩与工具使用展示。插件依赖本机已安装的 omp 可执行文件。
 
 ## 安装
 
 - 从 [Releases](https://github.com/gggtttfff/openidea-ai-code-explainer/releases) 下载 `pieory.ai-code-explainer-<version>.oiplugin`，在 OpenIDEA `设置 › 插件 › 从插件文件安装…` 导入。
-- 本机需安装 omp 并位于 PATH 中（`omp` 可执行）。
+- 本机需安装 omp：位于 PATH 中，或在 `设置 › 插件 › 已安装 › AI 代码解释` 的 `process:omp` 权限里指定 omp 可执行文件。
 
 ## 权限与原因
 

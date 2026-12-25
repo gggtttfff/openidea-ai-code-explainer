@@ -114,21 +114,74 @@ pub fn fetch_catalog(project: &Project) -> Result<Catalog, String> {
 fn fetch_models(project: &Project) -> Result<Vec<ModelOption>, String> {
     let output = project
         .run_process(OMP_PROGRAM, &["models".into(), "--json".into(), "--no-extensions".into()], None)
-        .map_err(map_process_error)?;
+        .map_err(|error| describe_omp_error(&error))?;
     if output.status != Some(0) {
         return Err(format!("omp models 退出码 {:?}：{}", output.status, summarize_text(&output.stderr)));
     }
     parse_models(&output.stdout)
 }
 
-fn map_process_error(error: Error) -> String {
+/// OMP 进程无法启动时统一使用的前缀，供 [`is_unavailable`] 判断。
+pub const UNAVAILABLE_PREFIX: &str = "OMP 不可用：";
+
+/// 是否是“进程没有任何机会启动”的错误（权限未授予、可执行文件为空、项目未信任）。
+pub fn is_unavailable(error: &str) -> bool {
+    error.starts_with(UNAVAILABLE_PREFIX)
+}
+
+/// 把宿主返回的进程错误转换成可操作的中文提示。
+pub fn describe_omp_error(error: &Error) -> String {
     match error {
-        Error::Denied(capability) => format!(
-            "需要 process:omp 权限（当前未授予：{capability}）。请在 设置 › 插件 › AI 代码解释 中允许该权限。"
+        Error::Denied(capability) if capability.starts_with("process:omp:") => format!(
+            "{UNAVAILABLE_PREFIX}已批准的 omp 可执行文件不可用：{capability}。\
+             请到 设置 › 插件 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。"
         ),
-        Error::NotFound(message) => format!("找不到 omp 可执行文件（{message}）。请确认 omp 已安装并在 PATH 中。"),
-        other => format!("调用 omp 失败：{other}"),
+        Error::Denied(capability) => format!(
+            "{UNAVAILABLE_PREFIX}调用本机 omp 需要 process:omp 权限（当前未授予：{capability}）。\
+             请到 设置 › 插件 › AI 代码解释 › 权限 中允许 process:omp，并为它选择 omp 可执行文件。"
+        ),
+        Error::NotFound(message) => format!(
+            "{UNAVAILABLE_PREFIX}找不到 omp 可执行文件（{message}）。\
+             请确认 omp 已安装并在 PATH 中，或在 设置 › 插件 › AI 代码解释 › 权限 里为 process:omp 选择 omp 可执行文件。"
+        ),
+        Error::Cancelled => "调用 omp 已取消。".to_owned(),
+        Error::Stale => "调用 omp 失败：状态已过期，请重试。".to_owned(),
+        Error::Failed(message) | Error::Invalid(message) => describe_process_failure(message),
     }
+}
+
+fn describe_process_failure(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    // 1.1 权限已勾选但可执行文件为空或未绑定（宿主批准时没找到程序，没有 pin）
+    if lower.contains("was not found on path when this permission was allowed")
+        || lower.contains("no program was confirmed")
+        || lower.contains("was not found on path")
+        || lower.contains("no such program")
+    {
+        return format!(
+            "{UNAVAILABLE_PREFIX}process:omp 权限已勾选，但没有绑定可用的 omp 可执行文件。\
+             请到 设置 › 插件 › AI 代码解释 › 权限 里清除 process:omp 后重新勾选以自动查找 PATH 中的 omp，\
+             或手动选择 omp 的完整可执行文件路径。（原始错误：{message}）"
+        );
+    }
+    // 1.2 已批准的 omp 被删除或内容变化
+    if lower.contains("changed since it was approved")
+        || lower.contains("changed or is missing")
+        || lower.contains("confirm the plugin's permissions again")
+    {
+        return format!(
+            "{UNAVAILABLE_PREFIX}已批准的 omp 可执行文件缺失或被修改。\
+             请到 设置 › 插件 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。（原始错误：{message}）"
+        );
+    }
+    // 1.3 项目未受信任
+    if lower.contains("not trusted for process execution") {
+        return format!(
+            "{UNAVAILABLE_PREFIX}当前项目未信任，OpenIDEA 不允许运行外部程序；\
+             请先信任该项目后重试。（原始错误：{message}）"
+        );
+    }
+    format!("启动 omp 失败：{message}")
 }
 
 /// 2.1 解析 `omp models --json` 输出。
@@ -328,7 +381,8 @@ pub fn run_chat(
     mut on_delta: impl FnMut(&str, &str, &[ToolUpdate], Option<&str>) -> bool,
 ) -> Result<Completion, AgentError> {
     let command = build_command(model, thinking, system_prompt, session_id, prompt, overlay_path);
-    let child = host::start(&command, Some(project)).map_err(map_start_error)?;
+    let child = host::start(&command, Some(project))
+        .map_err(|error| AgentError::Failed(describe_omp_error(&error)))?;
     // omp 在 stdin 是管道时会等待 EOF 才处理 -p；立即关闭 stdin，避免一直卡在生成中
     let _ = child.close_stdin();
     let started = Instant::now();
@@ -404,20 +458,6 @@ pub fn run_chat(
         }
     }
     Ok(stream.completion)
-}
-
-fn map_start_error(error: Error) -> AgentError {
-    match error {
-        Error::Denied(capability) => AgentError::Failed(format!(
-            "调用本机 OMP 只读 Agent 需要 process:omp 权限（当前未授予：{capability}）。\
-             请到 设置 › 插件 › AI 代码解释 的权限里允许 process:omp。"
-        )),
-        Error::NotFound(message) => AgentError::Failed(format!(
-            "找不到 omp 可执行文件（{message}）。请确认 omp 已安装并在 PATH 中，\
-             或在 设置 › 插件 › AI 代码解释 的权限里为 process:omp 指定可执行文件。"
-        )),
-        other => AgentError::Failed(format!("启动 omp 失败：{other}")),
-    }
 }
 
 fn push_stderr(buffer: &mut String, text: &str) {

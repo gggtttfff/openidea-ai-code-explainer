@@ -223,6 +223,11 @@
     background: rgba(209, 36, 47, 0.08);
   }
   .error-text { flex: 1; min-width: 140px; word-break: break-word; }
+  #plugin-alert { flex: none; margin: 6px 8px 0; }
+  .error-box.warning {
+    color: var(--warning);
+    background: rgba(180, 83, 9, 0.08);
+  }
 
   .composer {
     flex: none; border-top: 1px solid var(--border); padding: 8px;
@@ -317,6 +322,12 @@
     <p>代码按模型上下文窗口自动限制长度，长对话接近上限时会自动压缩上下文。</p>
     <p>模型和思考强度来自本机 OMP；点击左上角历史图标可打开当前项目的历史会话。</p>
     <p>会话只读，不会修改项目文件。</p>
+  </div>
+
+  <div id="plugin-alert" class="error-box hidden" role="alert">
+    <span id="plugin-alert-text" class="error-text"></span>
+    <button id="plugin-alert-settings" class="btn hidden" type="button">打开设置</button>
+    <button id="plugin-alert-retry" class="btn hidden" type="button">重新连接</button>
   </div>
 
   <main id="content">
@@ -415,6 +426,10 @@
   const referenceBar = $('reference-bar');
   const referenceLocation = $('reference-location');
   const referencePreview = $('reference-preview');
+  const pluginAlertEl = $('plugin-alert');
+  const pluginAlertText = $('plugin-alert-text');
+  const pluginAlertSettings = $('plugin-alert-settings');
+  const pluginAlertRetry = $('plugin-alert-retry');
 
   // Icons: Lucide copy / check, via Iconify (https://icon-sets.iconify.design/)
   const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
@@ -434,6 +449,10 @@
   let dirtyTurns = new Set();
   let framePending = false;
   let toastTimer = null;
+  let catalogError = '';
+  let pluginConnected = false;
+  let pluginUnresponsive = false;
+  let watchdogTimer = null;
 
   function post(message) {
     try {
@@ -449,6 +468,40 @@
     toast.classList.remove('hidden');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toast.classList.add('hidden'), 2200);
+  }
+
+  /* 插件级持久告警：模型目录读取失败（如 process:omp 可执行文件为空）或插件无响应 */
+  function renderPluginAlert() {
+    const message = catalogError ||
+      (pluginUnresponsive ? '插件没有响应：可能未启动或已被停止。请到 设置 › 插件 检查「AI 代码解释」是否启用并授权，然后点「重新连接」。' : '');
+    if (!message) {
+      pluginAlertEl.classList.add('hidden');
+      return;
+    }
+    pluginAlertText.textContent = message;
+    pluginAlertEl.classList.toggle('warning', !!catalogError);
+    pluginAlertSettings.classList.toggle('hidden', !catalogError);
+    pluginAlertRetry.classList.toggle('hidden', !pluginUnresponsive);
+    pluginAlertEl.classList.remove('hidden');
+  }
+
+  function startWatchdog() {
+    clearTimeout(watchdogTimer);
+    watchdogTimer = setTimeout(() => {
+      if (pluginConnected) return;
+      pluginUnresponsive = true;
+      renderPluginAlert();
+    }, 8000);
+  }
+
+  function notePluginMessage() {
+    if (pluginConnected) {
+      if (!pluginUnresponsive) return;
+    }
+    pluginConnected = true;
+    pluginUnresponsive = false;
+    clearTimeout(watchdogTimer);
+    renderPluginAlert();
   }
 
   function isNearBottom() {
@@ -1051,7 +1104,12 @@
       return;
     }
     if (!message || typeof message !== 'object') return;
+    notePluginMessage();
     if (message.type === 'snapshot') applySnapshot(message);
+    else if (message.type === 'catalogError') {
+      catalogError = message.message || '';
+      renderPluginAlert();
+    }
     else if (message.type === 'delta') applyDelta(message);
     else if (message.type === 'models') {
       models = Array.isArray(message.models) ? message.models : [];
@@ -1142,6 +1200,14 @@
   });
 
   $('error-settings').addEventListener('click', () => post({ op: 'open-settings' }));
+  pluginAlertSettings.addEventListener('click', () => post({ op: 'open-settings' }));
+  pluginAlertRetry.addEventListener('click', () => {
+    pluginUnresponsive = false;
+    pluginConnected = false;
+    renderPluginAlert();
+    startWatchdog();
+    post({ op: 'ready' });
+  });
   $('error-retry').addEventListener('click', () => {
     if (thread) {
       explainRequested.delete(thread.id);
@@ -1179,6 +1245,10 @@
   }
 
   renderHistory();
+  // 先按无会话渲染一次，插件快照未到或读取 OMP 较慢时页面和输入框也能立即使用
+  renderAll(false);
+  renderReference();
+  startWatchdog();
   post({ op: 'ready' });
 })();
 </script>
