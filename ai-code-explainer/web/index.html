@@ -269,6 +269,29 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
+  .loading-overlay {
+    position: fixed; inset: 0; z-index: 50;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+    background: rgba(127, 127, 127, 0.18);
+    backdrop-filter: blur(1.5px);
+  }
+  .loading-card {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: 14px 20px; min-width: 160px; max-width: 100%;
+    border: 1px solid var(--border); border-radius: 10px;
+    background: var(--openidea-bg-elevated, var(--surface));
+    color: var(--fg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    font-size: 12px;
+  }
+  .spinner {
+    width: 22px; height: 22px; border-radius: 50%;
+    border: 2px solid var(--border); border-top-color: var(--accent);
+    animation: loading-spin 0.8s linear infinite;
+  }
+  @keyframes loading-spin { to { transform: rotate(360deg); } }
+  .loading-hint { color: var(--fg-muted); font-size: 11px; text-align: center; }
+
   .toast {
     position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%);
     background: var(--openidea-bg-elevated, #2b2d30); color: var(--fg);
@@ -398,6 +421,14 @@
   </footer>
 </div>
 <div id="toast" class="toast hidden"></div>
+<div id="loading-overlay" class="loading-overlay hidden" role="status" aria-live="polite">
+  <div class="loading-card">
+    <div class="spinner" aria-hidden="true"></div>
+    <div id="loading-text">正在加载 OMP…</div>
+    <div id="loading-hint" class="loading-hint hidden">加载时间较长，若一直没有响应可以重试</div>
+    <button id="loading-retry" class="btn hidden" type="button">重试</button>
+  </div>
+</div>
 
 <script>
 (function () {
@@ -430,6 +461,10 @@
   const pluginAlertText = $('plugin-alert-text');
   const pluginAlertSettings = $('plugin-alert-settings');
   const pluginAlertRetry = $('plugin-alert-retry');
+  const loadingOverlay = $('loading-overlay');
+  const loadingText = $('loading-text');
+  const loadingHint = $('loading-hint');
+  const loadingRetry = $('loading-retry');
 
   // Icons: Lucide copy / check, via Iconify (https://icon-sets.iconify.design/)
   const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
@@ -454,6 +489,8 @@
   let pluginConnected = false;
   let pluginUnresponsive = false;
   let watchdogTimer = null;
+  let loading = false;
+  let loadingTimer = null;
 
   function post(message) {
     try {
@@ -499,6 +536,25 @@
       clearInterval(catalogRetryTimer);
       catalogRetryTimer = null;
     }
+  }
+
+  /* 打开面板读取 OMP 时的全屏加载遮罩；久等无结果时给出重试入口 */
+  function setLoading(on, label) {
+    loading = !!on;
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+    if (loading) {
+      loadingText.textContent = label || '正在加载 OMP…';
+      loadingHint.classList.add('hidden');
+      loadingRetry.classList.add('hidden');
+      loadingTimer = setTimeout(() => {
+        if (!loading) return;
+        loadingHint.classList.remove('hidden');
+        loadingRetry.classList.remove('hidden');
+      }, 15000);
+      questionEl.blur();
+    }
+    loadingOverlay.classList.toggle('hidden', !loading);
   }
 
   function startWatchdog() {
@@ -1129,6 +1185,7 @@
       renderPluginAlert();
       syncCatalogRetry();
     }
+    else if (message.type === 'loading') setLoading(!!message.loading, message.label || '正在加载 OMP…');
     else if (message.type === 'delta') applyDelta(message);
     else if (message.type === 'models') {
       models = Array.isArray(message.models) ? message.models : [];
@@ -1230,6 +1287,14 @@
     startWatchdog();
     post({ op: 'ready' });
   });
+  loadingRetry.addEventListener('click', () => {
+    setLoading(false);
+    pluginUnresponsive = false;
+    pluginConnected = false;
+    renderPluginAlert();
+    startWatchdog();
+    post({ op: 'ready' });
+  });
   $('error-retry').addEventListener('click', () => {
     if (thread) {
       explainRequested.delete(thread.id);
@@ -1239,6 +1304,7 @@
   });
 
   function sendQuestion() {
+    if (loading) return;
     const question = questionEl.value.trim();
     if (!canAsk() || (!question && !reference)) return;
     questionEl.value = '';

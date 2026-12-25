@@ -218,9 +218,16 @@ impl Views for Explainer {
                 // 1.1 先推快照与历史，页面先可用，避免读取 OMP 模型目录慢或失败时界面空白
                 self.post_snapshot();
                 self.post_history(ctx);
-                // 1.2 再读取模型目录；失败用持久错误条展示，不依赖会自动消失的轻提示
+                // 1.2 再读取模型目录；加载期间显示遮罩，失败用持久错误条展示
+                let loading_catalog = self.catalog.is_none();
+                if loading_catalog {
+                    self.post_loading(true, "正在加载 OMP…");
+                }
                 if let Err(message) = self.ensure_catalog(ctx) {
                     host::log(LogLevel::Warn, &format!("AI 代码解释：读取 OMP 模型列表失败：{message}"));
+                }
+                if loading_catalog {
+                    self.post_loading(false, "");
                 }
                 self.post_models();
                 self.post_preferences();
@@ -701,7 +708,16 @@ impl Explainer {
         };
 
         // 3.2 解析模型与思考强度；授权或可执行文件不可用时立即报错，避免启动进程时页面无反馈
-        if let Err(message) = self.ensure_catalog(ctx) {
+        let loading_catalog = self.catalog.is_none()
+            && !self.catalog_error.as_deref().is_some_and(omp::is_unavailable);
+        if loading_catalog {
+            self.post_loading(true, "正在加载 OMP…");
+        }
+        let catalog_result = self.ensure_catalog(ctx);
+        if loading_catalog {
+            self.post_loading(false, "");
+        }
+        if let Err(message) = catalog_result {
             host::log(LogLevel::Warn, &format!("AI 代码解释：读取模型列表失败：{message}"));
             if omp::is_unavailable(&message) {
                 self.finish_failure(thread_id, ThreadStatus::Error, &message, Partial::default(), Vec::new());
@@ -951,6 +967,12 @@ impl Explainer {
     /// 4.6.1 把模型目录读取失败（如 process:omp 可执行文件为空）的持久错误推给页面
     fn post_catalog_error(&self) {
         let message = serde_json::json!({ "type": "catalogError", "message": self.catalog_error });
+        let _ = host::post_view_message(VIEW_ID, &message.to_string());
+    }
+
+    /// 4.6.2 通知页面显示/隐藏加载遮罩（首次读取 OMP 模型目录较慢）
+    fn post_loading(&self, loading: bool, label: &str) {
+        let message = serde_json::json!({ "type": "loading", "loading": loading, "label": label });
         let _ = host::post_view_message(VIEW_ID, &message.to_string());
     }
 
@@ -1344,6 +1366,18 @@ mod tests {
         let runs = host.process_runs();
         assert!(runs.iter().any(|run| run.program == "omp" && run.args.first().map(String::as_str) == Some("models")));
         assert!(runs.iter().any(|run| run.program == "omp" && run.args.first().map(String::as_str) == Some("config")));
+
+        // 读取模型目录期间页面显示遮罩：loading true → loading false → models
+        let messages = view_messages(&host);
+        let loading: Vec<bool> = messages
+            .iter()
+            .filter(|value| value["type"] == "loading")
+            .filter_map(|value| value["loading"].as_bool())
+            .collect();
+        assert_eq!(loading, vec![true, false]);
+        let loading_index = messages.iter().position(|value| value["type"] == "loading").unwrap();
+        let models_index = messages.iter().position(|value| value["type"] == "models").unwrap();
+        assert!(loading_index < models_index, "loading overlay should start before model push");
     }
 
     #[test]
@@ -1455,6 +1489,12 @@ mod tests {
         assert!(message.contains("process:omp"), "catalog error should name the grant: {message}");
         assert!(omp::is_unavailable(message));
         assert_eq!(last_of_type(&host, "models")["models"], json!([]));
+        let loading: Vec<bool> = view_messages(&host)
+            .iter()
+            .filter(|value| value["type"] == "loading")
+            .filter_map(|value| value["loading"].as_bool())
+            .collect();
+        assert_eq!(loading, vec![true, false], "overlay must be closed after a failed load");
 
         // 告警条的“打开设置”直达权限页
         send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
