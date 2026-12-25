@@ -349,6 +349,7 @@
 
   <div id="plugin-alert" class="error-box hidden" role="alert">
     <span id="plugin-alert-text" class="error-text"></span>
+    <button id="plugin-alert-refresh" class="btn hidden" type="button">重新检测</button>
     <button id="plugin-alert-settings" class="btn hidden" type="button">打开设置</button>
     <button id="plugin-alert-retry" class="btn hidden" type="button">重新连接</button>
   </div>
@@ -459,6 +460,7 @@
   const referencePreview = $('reference-preview');
   const pluginAlertEl = $('plugin-alert');
   const pluginAlertText = $('plugin-alert-text');
+  const pluginAlertRefresh = $('plugin-alert-refresh');
   const pluginAlertSettings = $('plugin-alert-settings');
   const pluginAlertRetry = $('plugin-alert-retry');
   const loadingOverlay = $('loading-overlay');
@@ -485,7 +487,7 @@
   let framePending = false;
   let toastTimer = null;
   let catalogError = '';
-  let catalogRetryTimer = null;
+  let lastCatalogRefreshAt = 0;
   let pluginConnected = false;
   let pluginUnresponsive = false;
   let watchdogTimer = null;
@@ -518,24 +520,19 @@
     }
     pluginAlertText.textContent = message;
     pluginAlertEl.classList.toggle('warning', !!catalogError);
+    pluginAlertRefresh.classList.toggle('hidden', !catalogError);
     pluginAlertSettings.classList.toggle('hidden', !catalogError);
     pluginAlertRetry.classList.toggle('hidden', !pluginUnresponsive);
     pluginAlertEl.classList.remove('hidden');
   }
 
-  /* 告警期轮询：用户到设置里改完可执行文件后自动探测恢复，无需再发消息 */
-  function requestCatalogRefresh() {
+  /* 告警期按需探测：回到面板或点击“重新检测”时才重新检查 OMP，不在后台定时轮询 */
+  function requestCatalogRefresh(force) {
     if (!catalogError || document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (!force && now - lastCatalogRefreshAt < 1500) return;
+    lastCatalogRefreshAt = now;
     post({ op: 'refresh-catalog' });
-  }
-
-  function syncCatalogRetry() {
-    if (catalogError) {
-      if (!catalogRetryTimer) catalogRetryTimer = setInterval(requestCatalogRefresh, 2500);
-    } else if (catalogRetryTimer) {
-      clearInterval(catalogRetryTimer);
-      catalogRetryTimer = null;
-    }
   }
 
   /* 打开面板读取 OMP 时的全屏加载遮罩；久等无结果时给出重试入口 */
@@ -1183,7 +1180,6 @@
     else if (message.type === 'catalogError') {
       catalogError = message.message || '';
       renderPluginAlert();
-      syncCatalogRetry();
     }
     else if (message.type === 'loading') setLoading(!!message.loading, message.label || '正在加载 OMP…');
     else if (message.type === 'delta') applyDelta(message);
@@ -1268,8 +1264,8 @@
     setHelpOpen(false);
   });
 
-  window.addEventListener('focus', requestCatalogRefresh);
-  document.addEventListener('visibilitychange', requestCatalogRefresh);
+  window.addEventListener('focus', () => requestCatalogRefresh(false));
+  document.addEventListener('visibilitychange', () => requestCatalogRefresh(false));
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
@@ -1279,6 +1275,7 @@
   });
 
   $('error-settings').addEventListener('click', () => post({ op: 'open-settings' }));
+  pluginAlertRefresh.addEventListener('click', () => requestCatalogRefresh(true));
   pluginAlertSettings.addEventListener('click', () => post({ op: 'open-settings' }));
   pluginAlertRetry.addEventListener('click', () => {
     pluginUnresponsive = false;
