@@ -230,6 +230,44 @@ impl Views for Explainer {
                 self.web_selection_shown = false;
                 self.refresh_live_selection(ctx);
             }
+            "refresh-catalog" => {
+                // 1.1 页面在告警期轮询：重新探测 OMP，恢复后清除告警并补齐模型
+                if self.catalog.is_some() && self.catalog_error.is_none() {
+                    self.post_catalog_error();
+                    return Ok(());
+                }
+                if self.catalog.is_some() {
+                    // 1.1.1 目录缓存可能来自旧的权限配置，丢弃后重新探测
+                    self.catalog = None;
+                }
+                if let Err(message) = self.ensure_catalog(ctx) {
+                    host::log(LogLevel::Warn, &format!("AI 代码解释：重新读取 OMP 模型列表失败：{message}"));
+                    self.post_catalog_error();
+                    return Ok(());
+                }
+                self.post_models();
+                self.post_preferences();
+                self.post_catalog_error();
+                // 1.2 可执行文件恢复后，把上次因 OMP 不可用中断的会话复位为待处理，页面会自动重新请求
+                let unavailable_error = self.thread.as_ref().is_some_and(|thread| {
+                    thread.status == ThreadStatus::Error
+                        && thread.error.as_deref().is_some_and(omp::is_unavailable)
+                });
+                if unavailable_error && self.prepare_retry() {
+                    self.post_snapshot();
+                    return Ok(());
+                }
+                // 1.3 同步页面状态（例如权限变更使插件实例重启后，页面仍保留旧快照）
+                let busy = self
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| matches!(thread.status, ThreadStatus::Streaming | ThreadStatus::Pending));
+                if !busy {
+                    self.post_snapshot();
+                }
+                self.post_history(ctx);
+                return Ok(());
+            }
             "explain" => {
                 let request_id = message.get("requestId").and_then(|value| value.as_u64());
                 let should_run = matches!(
@@ -353,26 +391,34 @@ impl Explainer {
 
     /// 2.1 重新生成：解释代码的会话重发代码，直接提问的会话重答最后一条问题
     fn retry(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        if self.prepare_retry() {
+            self.run_stream(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// 2.1.1 把当前会话复位为待处理并准备提示词；返回是否可以重新运行
+    fn prepare_retry(&mut self) -> bool {
         let Some(thread) = self.thread.as_ref() else {
             self.post_toast("没有可重新生成的内容");
-            return Ok(());
+            return false;
         };
         if matches!(thread.status, ThreadStatus::Streaming | ThreadStatus::Pending) {
             self.post_toast("正在生成中，请稍候");
-            return Ok(());
+            return false;
         }
 
         // 1.1 直接提问创建的会话：重答最后一条问题，保留已有轮次
         if thread.turns.first().is_some_and(|turn| turn.question.is_some()) {
             let Some(last_index) = thread.turns.iter().rposition(|turn| turn.question.is_some()) else {
                 self.post_toast("没有可重新回答的问题");
-                return Ok(());
+                return false;
             };
             let question = thread.turns[last_index].question.clone().unwrap_or_default();
             let reference = if last_index == 0 { thread_reference(thread) } else { None };
             let id = thread.id;
             let Some(thread) = self.thread.as_mut() else {
-                return Ok(());
+                return false;
             };
             thread.error = None;
             thread.status = ThreadStatus::Pending;
@@ -385,19 +431,19 @@ impl Explainer {
                 thread.omp_session_id = make_session_id(id, &thread.path);
             }
             self.pending_prompt = Some(question_prompt(&question, reference.as_ref()));
-            return self.run_stream(ctx);
+            return true;
         }
 
         // 2.1 重新解释当前选中的代码，清空追问历史并复用当前历史条目
         let Some(thread) = self.thread.as_mut() else {
-            return Ok(());
+            return false;
         };
         thread.error = None;
         thread.status = ThreadStatus::Pending;
         thread.turns = vec![Turn::new(None)];
         thread.omp_session_id = make_session_id(thread.id, &thread.path);
         self.pending_prompt = None;
-        self.run_stream(ctx)
+        true
     }
 
     /// 2.2 在已有会话上追加一条追问；没有会话时按提问新建；引用当前选区时把代码一并带给模型
@@ -1414,6 +1460,45 @@ mod tests {
         send_view_message(&mut plugin, &host, json!({"op": "open-settings"}));
         assert_eq!(host.opened_permissions(), 1);
         assert!(host.opened_settings().is_empty());
+    }
+
+    #[test]
+    fn refresh_catalog_recovers_after_process_permission_is_granted() {
+        let host = MockHost::install().with_capabilities(&["editor.read", "project.read"]);
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "ready"}));
+        assert!(omp::is_unavailable(last_of_type(&host, "catalogError")["message"].as_str().unwrap()));
+
+        // 用户在设置里重新选择可执行文件后，页面轮询触发重新探测
+        let host = install_host();
+        install_omp(&host);
+        send_view_message(&mut plugin, &host, json!({"op": "refresh-catalog"}));
+
+        assert_eq!(last_of_type(&host, "catalogError")["message"], Value::Null);
+        assert_eq!(last_of_type(&host, "models")["models"].as_array().unwrap().len(), 3);
+        assert_eq!(last_of_type(&host, "preferences")["model"], "prov/a");
+    }
+
+    #[test]
+    fn refresh_catalog_resumes_interrupted_thread_after_recovery() {
+        let host = MockHost::install().with_capabilities(&["editor.read", "project.read"]);
+        host.open_editor("/project/app.py", "python", "a = 1\n", &[(0, 0, 0, 5)]);
+        let mut plugin = Explainer::default();
+        plugin.run_command("explain", &host.invocation(), None).unwrap();
+        let request_id = last_snapshot(&host)["thread"]["id"].as_u64().unwrap();
+        send_view_message(&mut plugin, &host, json!({"op": "explain", "requestId": request_id}));
+        assert_eq!(last_snapshot(&host)["thread"]["status"], "error");
+
+        // 可执行文件恢复后轮询：告警清除，会话复位为 pending，页面收到后自动重新发起 explain
+        let host = install_host();
+        install_omp(&host);
+        send_view_message(&mut plugin, &host, json!({"op": "refresh-catalog"}));
+
+        assert_eq!(last_of_type(&host, "catalogError")["message"], Value::Null);
+        let snapshot = last_snapshot(&host);
+        assert_eq!(snapshot["thread"]["status"], "pending");
+        assert_eq!(snapshot["thread"]["error"], Value::Null);
+        assert_eq!(snapshot["thread"]["id"], request_id);
     }
 
     #[test]

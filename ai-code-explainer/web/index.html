@@ -450,6 +450,7 @@
   let framePending = false;
   let toastTimer = null;
   let catalogError = '';
+  let catalogRetryTimer = null;
   let pluginConnected = false;
   let pluginUnresponsive = false;
   let watchdogTimer = null;
@@ -483,6 +484,21 @@
     pluginAlertSettings.classList.toggle('hidden', !catalogError);
     pluginAlertRetry.classList.toggle('hidden', !pluginUnresponsive);
     pluginAlertEl.classList.remove('hidden');
+  }
+
+  /* 告警期轮询：用户到设置里改完可执行文件后自动探测恢复，无需再发消息 */
+  function requestCatalogRefresh() {
+    if (!catalogError || document.visibilityState === 'hidden') return;
+    post({ op: 'refresh-catalog' });
+  }
+
+  function syncCatalogRetry() {
+    if (catalogError) {
+      if (!catalogRetryTimer) catalogRetryTimer = setInterval(requestCatalogRefresh, 2500);
+    } else if (catalogRetryTimer) {
+      clearInterval(catalogRetryTimer);
+      catalogRetryTimer = null;
+    }
   }
 
   function startWatchdog() {
@@ -1088,6 +1104,8 @@
       }
     }
     if (thread && thread.status === 'error') {
+      // 错误后允许同一会话在复位为 pending 时自动重新发起
+      explainRequested.delete(thread.id);
       autoScroll = true;
     }
     renderAll(thread && thread.id !== previousId);
@@ -1109,6 +1127,7 @@
     else if (message.type === 'catalogError') {
       catalogError = message.message || '';
       renderPluginAlert();
+      syncCatalogRetry();
     }
     else if (message.type === 'delta') applyDelta(message);
     else if (message.type === 'models') {
@@ -1191,6 +1210,9 @@
     if (helpPopover.contains(event.target) || helpBtn.contains(event.target)) return;
     setHelpOpen(false);
   });
+
+  window.addEventListener('focus', requestCatalogRefresh);
+  document.addEventListener('visibilitychange', requestCatalogRefresh);
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
