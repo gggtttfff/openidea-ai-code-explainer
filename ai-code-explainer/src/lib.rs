@@ -1779,6 +1779,29 @@ mod tests {
         let error = probe["error"].as_str().unwrap();
         assert!(error.contains("process:omp"), "{error}");
         assert!(omp::is_unavailable(error), "{error}");
+
+        // 2.1 可执行文件能启动但退出码非 0：带统一前缀、十进制退出码与权限页指引
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.on_process("omp", |_, _| {
+            Ok(ProcessOutput { status: Some(2), stdout: String::new(), stderr: "unknown flag --version\n".to_owned() })
+        });
+        send_view_message(&mut plugin, &host, json!({"op": "probe-omp"}));
+        let probe = last_of_type(&host, "ompProbe");
+        assert_eq!(probe["ok"], false);
+        let error = probe["error"].as_str().unwrap();
+        assert!(omp::is_unavailable(error), "{error}");
+        assert!(error.contains("退出码 2"), "{error}");
+        assert!(error.contains("unknown flag --version"), "{error}");
+
+        // 2.2 退出码为 0 但没有版本输出：同样带统一前缀和权限页指引
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.on_process("omp", |_, _| Ok(ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() }));
+        send_view_message(&mut plugin, &host, json!({"op": "probe-omp"}));
+        let probe = last_of_type(&host, "ompProbe");
+        assert_eq!(probe["ok"], false);
+        let error = probe["error"].as_str().unwrap();
+        assert!(omp::is_unavailable(error), "{error}");
+        assert!(error.contains("没有输出版本信息"), "{error}");
     }
 
     #[test]
@@ -1837,9 +1860,9 @@ mod tests {
         let (id, entries) = history::upsert("/project", revived).unwrap();
         assert_eq!(id, first_id);
         assert_eq!(entries.len(), 30);
-        // 同一毫秒内多条记录 updated_at 相同，按 id 倒序，条目位置不固定
-        let saved = entries.iter().find(|entry| entry.id == first_id).expect("revived entry should be kept");
-        assert_eq!(saved.created_at, 1_600_000_000_000);
+        // 1.3 复活条目的 updated_at 高于其余记录，稳定排在首位且不被上限截断
+        assert_eq!(entries[0].id, first_id);
+        assert_eq!(entries[0].created_at, 1_600_000_000_000);
         assert_eq!(history::find("/project", first_id).unwrap().created_at, 1_600_000_000_000);
     }
 

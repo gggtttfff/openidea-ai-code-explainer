@@ -121,6 +121,9 @@ pub fn upsert(
             if entry.created_at == 0 {
                 entry.created_at = now;
             }
+            // 1.2 复活条目排到所有并列时间之前，避免插入后被上限截断
+            let latest_updated_at = entries.iter().map(|item| item.updated_at).max().unwrap_or(0);
+            entry.updated_at = now.max(latest_updated_at.saturating_add(1));
             entries.insert(0, entry.clone());
         }
     }

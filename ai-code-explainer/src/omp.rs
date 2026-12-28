@@ -130,17 +130,34 @@ pub fn probe_version(project: Option<&Project>) -> Result<String, String> {
     }
     .map_err(|error| describe_omp_error(&error))?;
     if output.status != Some(0) {
-        return Err(format!("omp --version 退出码 {:?}：{}", output.status, summarize_text(&output.stderr)));
+        let status = output.status.unwrap_or(-1);
+        // 1.1 优先展示 stderr，没有时退回 stdout
+        let detail = summarize_text(&output.stderr);
+        let detail = if detail.is_empty() { summarize_text(&output.stdout) } else { detail };
+        let summary = if detail.is_empty() {
+            format!("omp --version 退出码 {status}")
+        } else {
+            format!("omp --version 退出码 {status}：{detail}")
+        };
+        return Err(probe_failure(&summary));
     }
-    // 1.1 版本信息通常在 stdout，个别构建写到 stderr，统一兜底
+    // 1.2 版本信息通常在 stdout，个别构建写到 stderr，统一兜底
     let mut version = summarize_text(&output.stdout);
     if version.is_empty() {
         version = summarize_text(&output.stderr);
     }
     if version.is_empty() {
-        return Err("omp --version 没有输出版本信息".to_owned());
+        return Err(probe_failure("omp --version 没有输出版本信息"));
     }
     Ok(version)
+}
+
+/// 1.3 探测失败（退出码非 0 或没有版本输出）时统一带不可用前缀和权限页指引。
+fn probe_failure(detail: &str) -> String {
+    format!(
+        "{UNAVAILABLE_PREFIX}{detail}。\
+         请到 设置 › 插件 › 已安装 › AI 代码解释 › 权限 里重新选择 omp 可执行文件。"
+    )
 }
 
 /// OMP 进程无法启动时统一使用的前缀，供 [`is_unavailable`] 判断。

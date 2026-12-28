@@ -91,7 +91,7 @@
   .popover p:last-child { margin-bottom: 0; }
   #settings-popover { width: min(320px, calc(100% - 16px)); }
   .popover-title { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--fg); }
-  .popover-hint { margin: 8px 0 0; color: var(--fg-muted); font-size: 11px; line-height: 1.6; }
+  p.popover-hint { margin: 8px 0 0; color: var(--fg-muted); font-size: 11px; line-height: 1.6; }
   .omp-probe {
     display: flex; flex-direction: column; gap: 2px;
     padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius);
@@ -534,6 +534,7 @@
   let ompProbeVersion = '';
   let ompProbeError = '';
   let lastProbeAt = 0;
+  let probeTimer = null;
 
   function post(message) {
     try {
@@ -797,6 +798,14 @@
     ompProbeState = 'probing';
     renderOmpProbe();
     post({ op: 'probe-omp' });
+    // 插件未启动或不可用时收不到结果，超时后提示检查并允许手动重试
+    clearTimeout(probeTimer);
+    probeTimer = setTimeout(() => {
+      if (ompProbeState !== 'probing') return;
+      ompProbeState = 'error';
+      ompProbeError = '检测超时：插件没有响应，请检查「AI 代码解释」是否已启用并授权，然后点击“重新检测”。';
+      renderOmpProbe();
+    }, 8000);
   }
 
   function setSettingsOpen(open) {
@@ -1290,6 +1299,8 @@
     } else if (message.type === 'toast') {
       showToast(message.message || '');
     } else if (message.type === 'ompProbe') {
+      clearTimeout(probeTimer);
+      probeTimer = null;
       if (message.ok) {
         ompProbeState = 'ok';
         ompProbeVersion = String(message.version || '');
