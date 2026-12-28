@@ -157,7 +157,7 @@ pub struct Explainer {
     live_selection: Option<SelectionRef>,
     /// 用户点 × 删除过的选区签名，选区变化后重置。
     dismissed_selection: Option<String>,
-    /// 上次处理过的选区签名（含空选区），避免光标微动重复读取文档。
+    /// 上次处理过的路径、文档版本与选区签名（含空选区），用于去重。
     last_selection_signature: Option<String>,
     /// 页面当前是否显示着引用。
     web_selection_shown: bool,
@@ -628,15 +628,16 @@ impl Explainer {
         let Ok(selections) = editor.selections() else {
             return;
         };
+        let Ok(document) = editor.document() else {
+            return;
+        };
         let path = editor.path();
-        let signature = selection_signature(&path, &selections);
+        // 1.1 签名带上文档版本：选中范围内文本被改（如撤销/格式化）但光标不动时也要重新引用
+        let signature = selection_signature(&path, document.version, &selections);
         if self.last_selection_signature.as_deref() == Some(signature.as_str()) {
             return;
         }
         self.last_selection_signature = Some(signature);
-        let Ok(document) = editor.document() else {
-            return;
-        };
         let limit = self.code_char_limit();
         let reference = capture_reference(&path, &editor.language(), &document, &selections, limit);
         let Some(reference) = reference else {
@@ -870,10 +871,11 @@ impl Explainer {
             );
             return;
         }
-        let display_answer = if completion.content.trim().is_empty() {
-            completion.reasoning.clone()
+        // 1.1 模型只返回思考过程时把它作为回答展示，并清空折叠区避免重复显示
+        let (display_answer, reasoning) = if completion.content.trim().is_empty() {
+            (completion.reasoning.clone(), String::new())
         } else {
-            completion.content.clone()
+            (completion.content.clone(), completion.reasoning.clone())
         };
         let root = project_root(ctx);
         let Some(thread) = self.thread.as_mut() else { return };
@@ -882,7 +884,7 @@ impl Explainer {
         }
         if let Some(turn) = thread.turns.last_mut() {
             turn.answer = display_answer;
-            turn.reasoning = completion.reasoning;
+            turn.reasoning = reasoning;
             turn.tools = tools;
         }
         thread.status = ThreadStatus::Done;
@@ -983,6 +985,8 @@ impl Explainer {
         let message = serde_json::json!({
             "type": "preferences",
             "model": selection.model,
+            // 用户实际保存的偏好；空串表示跟随 OMP 默认模型，供下拉框回显“跟随默认”
+            "preferredModel": preferences.model,
             "thinking": selection.thinking,
             "thinkingOptions": selection.thinking_options,
             "defaultModel": catalog.default_model,
@@ -1090,9 +1094,9 @@ fn capture_selection(document: &Document, selections: &[Range], limit: usize) ->
     })
 }
 
-/// 5.1.1 计算选区签名：文件路径 + 每个选区的起止位置，用于去重和取消引用
-fn selection_signature(path: &str, selections: &[Range]) -> String {
-    let mut signature = path.to_owned();
+/// 5.1.1 计算选区签名：文件路径 + 文档版本 + 每个选区的起止位置，用于去重和取消引用
+fn selection_signature(path: &str, version: u64, selections: &[Range]) -> String {
+    let mut signature = format!("{path}@{version}");
     for range in selections {
         signature.push_str(&format!(
             "|{}:{}-{}:{}",
@@ -1141,7 +1145,7 @@ fn capture_reference(
         end_line: end_line.saturating_add(1),
         code,
         preview,
-        key: selection_signature(path, selections),
+        key: selection_signature(path, document.version, selections),
         truncated,
     })
 }
@@ -1348,6 +1352,7 @@ mod tests {
 
         let preferences = last_of_type(&host, "preferences");
         assert_eq!(preferences["model"], "prov/a");
+        assert_eq!(preferences["preferredModel"], "");
         assert_eq!(preferences["thinking"], "high");
         assert_eq!(preferences["thinkingOptions"], json!(["low", "high", "max"]));
         assert_eq!(preferences["defaultModel"], "prov/a");
@@ -1406,6 +1411,14 @@ mod tests {
         send_view_message(&mut plugin, &host, json!({"op": "set-model", "model": "prov/a"}));
         assert_eq!(last_of_type(&host, "preferences")["thinking"], "high");
         assert_eq!(prefs::load().thinking, "high");
+
+        // 选择“跟随默认”：清空模型偏好，回显跟随默认并解析到 OMP 默认模型
+        send_view_message(&mut plugin, &host, json!({"op": "set-model", "model": ""}));
+        let preferences = last_of_type(&host, "preferences");
+        assert_eq!(prefs::load().model, "");
+        assert_eq!(preferences["preferredModel"], "");
+        assert_eq!(preferences["model"], "prov/a");
+        assert_eq!(preferences["defaultModel"], "prov/a");
     }
 
     #[test]
@@ -1729,6 +1742,67 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_only_answer_is_shown_once() {
+        let host = install_host();
+        install_omp(&host);
+        host.open_editor("/project/src/main.rs", "rust", "fn main() {}\n", &[(0, 0, 0, 12)]);
+        let mut plugin = Explainer::default();
+        plugin.run_command("explain", &host.invocation(), None).unwrap();
+        let thread_id = last_snapshot(&host)["thread"]["id"].as_u64().unwrap();
+
+        plugin.finish_success(
+            &host.invocation(),
+            thread_id,
+            Completion { content: "  \n".into(), reasoning: "只有思考过程".into() },
+            Vec::new(),
+        );
+
+        let thread = plugin.thread.as_ref().unwrap();
+        assert_eq!(thread.status, ThreadStatus::Done);
+        assert_eq!(thread.turns[0].answer, "只有思考过程");
+        assert_eq!(thread.turns[0].reasoning, "");
+    }
+
+    #[test]
+    fn evicted_history_entry_keeps_created_at_when_saved_again() {
+        let _host = install_host();
+        let blank = || history::HistoryEntry {
+            id: 0,
+            created_at: 0,
+            updated_at: 0,
+            path: "a.rs".into(),
+            language: "rust".into(),
+            start_line: 1,
+            end_line: 1,
+            code: String::new(),
+            truncated: false,
+            turns: Vec::new(),
+            omp_session_id: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+        };
+        let (first_id, _) = history::upsert("/project", blank()).unwrap();
+        // 1.1 新增 30 条（上限）把第一条挤出历史
+        for index in 0..30 {
+            let mut entry = blank();
+            entry.path = format!("f{index}.rs");
+            history::upsert("/project", entry).unwrap();
+        }
+        assert!(history::find("/project", first_id).is_none());
+
+        // 1.2 同一条会话再次保存时保留原创建时间
+        let mut revived = blank();
+        revived.id = first_id;
+        revived.created_at = 1_600_000_000_000;
+        let (id, entries) = history::upsert("/project", revived).unwrap();
+        assert_eq!(id, first_id);
+        assert_eq!(entries.len(), 30);
+        assert_eq!(entries[0].id, first_id);
+        assert_eq!(entries[0].created_at, 1_600_000_000_000);
+        assert_eq!(history::find("/project", first_id).unwrap().created_at, 1_600_000_000_000);
+    }
+
+    #[test]
     fn live_selection_updates_preview_and_respects_dismiss() {
         let host = install_host();
         install_omp(&host);
@@ -1780,6 +1854,17 @@ mod tests {
         let selection = last_of_type(&host, "selection");
         assert_eq!(selection["selection"]["preview"], "main()");
         assert_eq!(selection["selection"]["startLine"], 1);
+
+        // 光标与选区不变、文档被编辑（版本变化）时也要重新提取引用
+        let before = view_messages(&host).into_iter().filter(|value| value["type"] == "selection").count();
+        host.type_in_editor("\n// edited\n");
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        let after = view_messages(&host).into_iter().filter(|value| value["type"] == "selection").count();
+        assert_eq!(after, before + 1, "document version change should repost the reference");
+        assert_eq!(last_of_type(&host, "selection")["selection"]["preview"], "main()");
     }
 
     #[test]

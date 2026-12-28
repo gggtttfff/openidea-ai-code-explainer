@@ -117,7 +117,10 @@ pub fn upsert(
             entry.created_at = existing.created_at;
             *existing = entry.clone();
         } else {
-            entry.created_at = now;
+            // 1.1 原条目已被上限挤出：保留会话原有创建时间，不重置为当前时间
+            if entry.created_at == 0 {
+                entry.created_at = now;
+            }
             entries.insert(0, entry.clone());
         }
     }

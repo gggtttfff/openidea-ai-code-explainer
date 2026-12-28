@@ -597,6 +597,9 @@
       groups.get(model.provider).push(model);
     });
     const parts = [];
+    // 1.1 始终保留“跟随默认”，选过具体模型后也能切回 OMP 默认模型
+    const defaultLabel = prefs.defaultModel ? '跟随默认（' + prefs.defaultModel.split('/').pop() + '）' : '跟随默认';
+    parts.push('<option value="">' + escapeHtml(defaultLabel) + '</option>');
     groups.forEach((items, provider) => {
       parts.push('<optgroup label="' + escapeAttr(provider) + '">');
       items.forEach((model) => {
@@ -607,9 +610,8 @@
     });
     modelSelect.innerHTML = parts.join('');
     modelSelect.disabled = false;
-    const exists = models.some((model) => model.selector === selected);
-    const fallback = models.some((model) => model.selector === prefs.defaultModel) ? prefs.defaultModel : models[0].selector;
-    modelSelect.value = exists ? selected : fallback;
+    const exists = !!selected && models.some((model) => model.selector === selected);
+    modelSelect.value = exists ? selected : '';
     modelSelect.title = modelSelect.options[modelSelect.selectedIndex]?.textContent || '模型';
   }
 
@@ -1189,7 +1191,8 @@
       renderThinkingSelect();
     } else if (message.type === 'preferences') {
       prefs = {
-        model: message.model || '',
+        // 空串表示跟随默认；旧版后端没有 preferredModel 字段时退回解析后的模型
+        model: message.preferredModel != null ? message.preferredModel : (message.model || ''),
         thinking: message.thinking || 'high',
         thinkingOptions: Array.isArray(message.thinkingOptions) ? message.thinkingOptions : [],
         defaultModel: message.defaultModel || '',
