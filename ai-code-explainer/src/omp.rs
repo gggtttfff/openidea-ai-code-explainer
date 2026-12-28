@@ -121,6 +121,28 @@ fn fetch_models(project: &Project) -> Result<Vec<ModelOption>, String> {
     parse_models(&output.stdout)
 }
 
+/// 1.2 探测宿主已批准的 omp 是否可运行并返回版本信息，用于设置弹层的检测与校验。
+pub fn probe_version(project: Option<&Project>) -> Result<String, String> {
+    let args = ["--version".to_owned()];
+    let output = match project {
+        Some(project) => project.run_process(OMP_PROGRAM, &args, None),
+        None => host::run_process(OMP_PROGRAM, &args, None),
+    }
+    .map_err(|error| describe_omp_error(&error))?;
+    if output.status != Some(0) {
+        return Err(format!("omp --version 退出码 {:?}：{}", output.status, summarize_text(&output.stderr)));
+    }
+    // 1.1 版本信息通常在 stdout，个别构建写到 stderr，统一兜底
+    let mut version = summarize_text(&output.stdout);
+    if version.is_empty() {
+        version = summarize_text(&output.stderr);
+    }
+    if version.is_empty() {
+        return Err("omp --version 没有输出版本信息".to_owned());
+    }
+    Ok(version)
+}
+
 /// OMP 进程无法启动时统一使用的前缀，供 [`is_unavailable`] 判断。
 pub const UNAVAILABLE_PREFIX: &str = "OMP 不可用：";
 

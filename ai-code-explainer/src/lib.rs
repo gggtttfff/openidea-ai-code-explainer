@@ -275,6 +275,7 @@ impl Views for Explainer {
                 self.post_history(ctx);
                 return Ok(());
             }
+            "probe-omp" => self.probe_omp(ctx),
             "explain" => {
                 let request_id = message.get("requestId").and_then(|value| value.as_u64());
                 let should_run = matches!(
@@ -685,6 +686,21 @@ impl Explainer {
             host::log(LogLevel::Debug, &format!("AI 代码解释：推送选区失败：{error}"));
         }
         self.web_selection_shown = shown;
+    }
+
+    /// 2.13 探测宿主批准的 omp 是否可用并推送版本，供设置弹层检测与校验执行文件
+    fn probe_omp(&mut self, ctx: &Invocation) {
+        let result = omp::probe_version(ctx.project().as_ref());
+        let message = match result {
+            Ok(version) => serde_json::json!({ "type": "ompProbe", "ok": true, "version": version }),
+            Err(error) => {
+                host::log(LogLevel::Warn, &format!("AI 代码解释：检测 omp 失败：{error}"));
+                serde_json::json!({ "type": "ompProbe", "ok": false, "error": error })
+            }
+        };
+        if let Err(error) = host::post_view_message(VIEW_ID, &message.to_string()) {
+            host::log(LogLevel::Debug, &format!("AI 代码解释：推送 omp 检测结果失败：{error}"));
+        }
     }
 
     /// 3.1 调用 OMP 只读 Agent 并把增量推给页面
@@ -1306,6 +1322,8 @@ mod tests {
             let first = args.first().map(String::as_str).unwrap_or("");
             let (stdout, stderr) = if first == "models" {
                 (models_stdout(), String::new())
+            } else if first == "--version" {
+                ("omp/19.8.15\n".to_owned(), String::new())
             } else if first == "config" {
                 (r#"{"default":"prov/a:high"}"#.to_owned(), String::new())
             } else {
@@ -1742,6 +1760,28 @@ mod tests {
     }
 
     #[test]
+    fn probe_omp_reports_version_and_actionable_error() {
+        let host = install_host();
+        install_omp(&host);
+        let mut plugin = Explainer::default();
+        send_view_message(&mut plugin, &host, json!({"op": "probe-omp"}));
+        let probe = last_of_type(&host, "ompProbe");
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["version"], "omp/19.8.15");
+        assert_eq!(probe["error"], Value::Null);
+        assert!(host.process_runs().iter().any(|run| run.program == "omp" && run.args == vec!["--version".to_owned()]));
+
+        // 未授予 process:omp 时返回可操作错误，告警条可引导到权限页
+        let host = MockHost::install().with_capabilities(&["editor.read", "project.read"]);
+        send_view_message(&mut plugin, &host, json!({"op": "probe-omp"}));
+        let probe = last_of_type(&host, "ompProbe");
+        assert_eq!(probe["ok"], false);
+        let error = probe["error"].as_str().unwrap();
+        assert!(error.contains("process:omp"), "{error}");
+        assert!(omp::is_unavailable(error), "{error}");
+    }
+
+    #[test]
     fn reasoning_only_answer_is_shown_once() {
         let host = install_host();
         install_omp(&host);
@@ -1797,8 +1837,9 @@ mod tests {
         let (id, entries) = history::upsert("/project", revived).unwrap();
         assert_eq!(id, first_id);
         assert_eq!(entries.len(), 30);
-        assert_eq!(entries[0].id, first_id);
-        assert_eq!(entries[0].created_at, 1_600_000_000_000);
+        // 同一毫秒内多条记录 updated_at 相同，按 id 倒序，条目位置不固定
+        let saved = entries.iter().find(|entry| entry.id == first_id).expect("revived entry should be kept");
+        assert_eq!(saved.created_at, 1_600_000_000_000);
         assert_eq!(history::find("/project", first_id).unwrap().created_at, 1_600_000_000_000);
     }
 
