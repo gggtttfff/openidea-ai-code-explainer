@@ -639,14 +639,22 @@
       groups.get(model.provider).push(model);
     });
     const parts = [];
-    // 1.1 始终保留“跟随默认”，选过具体模型后也能切回 OMP 默认模型
-    const defaultLabel = prefs.defaultModel ? '跟随默认（' + prefs.defaultModel.split('/').pop() + '）' : '跟随默认';
-    parts.push('<option value="">' + escapeHtml(defaultLabel) + '</option>');
+    // 1.1 始终保留“跟随默认”，选过具体模型后也能切回 OMP 默认模型；下拉只显示名称，悬停 title 展示模型 ID
+    const defaultModel = models.find((model) => model.selector === prefs.defaultModel);
+    const defaultName = defaultModel
+      ? (defaultModel.name || defaultModel.selector.split('/').pop())
+      : (prefs.defaultModel ? prefs.defaultModel.split('/').pop() : '');
+    const defaultLabel = defaultName ? '跟随默认（' + defaultName + '）' : '跟随默认';
+    const defaultTitle = prefs.defaultModel || '跟随默认';
+    parts.push('<option value="" title="' + escapeAttr(defaultTitle) + '">' + escapeHtml(defaultLabel) + '</option>');
     groups.forEach((items, provider) => {
       parts.push('<optgroup label="' + escapeAttr(provider) + '">');
       items.forEach((model) => {
-        const label = model.name && model.name !== model.selector ? model.name + ' · ' + model.selector.split('/').pop() : model.selector.split('/').pop();
-        parts.push('<option value="' + escapeAttr(model.selector) + '">' + escapeHtml(label) + '</option>');
+        const label = model.name || model.selector.split('/').pop();
+        parts.push(
+          '<option value="' + escapeAttr(model.selector) + '" title="' + escapeAttr(model.selector) + '">'
+          + escapeHtml(label) + '</option>'
+        );
       });
       parts.push('</optgroup>');
     });
@@ -654,7 +662,7 @@
     modelSelect.disabled = false;
     const exists = !!selected && models.some((model) => model.selector === selected);
     modelSelect.value = exists ? selected : '';
-    modelSelect.title = modelSelect.options[modelSelect.selectedIndex]?.textContent || '模型';
+    modelSelect.title = exists ? selected : defaultTitle;
   }
 
   function renderThinkingSelect() {
@@ -1317,7 +1325,7 @@
   /* ---------------------------------------------------------------- Events */
 
   modelSelect.addEventListener('change', () => {
-    modelSelect.title = modelSelect.options[modelSelect.selectedIndex]?.textContent || '模型';
+    modelSelect.title = modelSelect.value || prefs.defaultModel || '跟随默认';
     post({ op: 'set-model', model: modelSelect.value });
   });
 
